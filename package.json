@@ -1,8 +1,17 @@
 {
   "name": "dsh-plugin-index-context",
   "version": "0.1.0",
-  "description": "KV-cache-friendly two-tier indexed context engine plugin for DeepSeek Harness (dsh) with immutable turn summaries, mechanical weights, overflow archiving, tool output truncation to disk and ephemeral read-back folding.",
-  "license": "MIT",
+  "description": "A cache-stable long-term precise memory mechanism: KV cache stays stable, your agent almost never forgets, and not a single raw turn is lost — accurate recall without any vector DB.",
+  "license": "Apache-2.0",
+  "author": "jiangzhouzimariner-bot",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/jiangzhouzimariner-bot/Index-Library-Context-Mechanism.git"
+  },
+  "homepage": "https://github.com/jiangzhouzimariner-bot/Index-Library-Context-Mechanism#readme",
+  "bugs": {
+    "url": "https://github.com/jiangzhouzimariner-bot/Index-Library-Context-Mechanism/issues"
+  },
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
@@ -23,7 +32,8 @@
     "docs",
     "README.md",
     "README.zh-CN.md",
-    "LICENSE"
+    "LICENSE",
+    "NOTICE"
   ],
   "keywords": [
     "dsh-plugin",

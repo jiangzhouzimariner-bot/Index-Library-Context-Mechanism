@@ -1,22 +1,22 @@
 /**
- * Bidirectional mechanical weight tests (plugin integration level).
+ * Mechanical recall-count tests (plugin integration level).
  *
- * - Boost: reading an archived turn through `get_turn_raw` or a filtered
- *   `open_library` raises its read count and weight, and the library directory
- *   lists it first.
- * - Decay: archived turns that are never revisited lose weight deterministically
- *   as new turns arrive, sink out of the Tier-1 highlights, yet stay fully
- *   retrievable from the cold ledger.
+ * v1.0.0 rule: recall never rewrites a frozen summary and never prints a score
+ * into the resident prefix. The only effects of a read-back are:
+ *
+ * 1. the disk-side `recall_count` of the read turn increments;
+ * 2. `open_library(library_id)`/`get_turn_raw` order their own output by recall;
+ * 3. a pack prompt renders `[库内回读权重: ...]` from those counters;
+ * 4. the next turn frozen after a read starts with a code-written `[回读: Turn N]`.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import * as plugin from '../src/index.js'
 import { IndexContextCompactionEngine } from '../src/plugin/compaction.js'
 import {
+  beginTurn,
   derivedText,
   executeToolStep,
   finishTurn,
-  appendUserMessage,
-  beginTurn,
   mountHarness,
   runPreStep,
   simulateTurn,
@@ -38,168 +38,141 @@ async function boot(config: Record<string, unknown>, sessionId: string): Promise
   return harness
 }
 
-describe('bidirectional weights: read-back boosts priority', () => {
-  it('get_turn_raw boosts the archived turn and the Tier-1 directory lists it first', async () => {
-    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'boost-session')
+describe('mechanical recall: get_turn_raw increments the disk counter only', () => {
+  it('bumps recall_count, leaves the frozen summary byte-identical, and never prints a score', async () => {
+    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'recall-session')
     const { ctx, session, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
 
-    // Turn 1: a distinctive topic that a later search will revisit.
     await simulateTurn(ctx, agent, 1, {
       userText: 'investigate the retry storm in worker.ts',
       reply: 'found retry storm root cause <turn_index>retry storm fix in worker.ts with backoff cap</turn_index>',
     })
-    await simulateTurn(ctx, agent, 2, {
-      userText: 'update docs',
-      reply: 'docs updated <turn_index>documentation update for readme</turn_index>',
-    })
-    await simulateTurn(ctx, agent, 3, {
-      userText: 'add unit test',
-      reply: 'tests added <turn_index>added unit test for parser</turn_index>',
-    })
+    await simulateTurn(ctx, agent, 2, { reply: 'docs updated <turn_index>documentation update for readme</turn_index>' })
+    await simulateTurn(ctx, agent, 3, { reply: 'tests added <turn_index>added unit test for parser</turn_index>' })
     // Rolling with hotWindowTurns=1: turns 1 and 2 are archived, turn 3 is hot.
-    expect(compaction.currentEngine.archivedTurns('boost-session')).toEqual([1, 2])
-    expect(compaction.currentEngine.summaryOf('boost-session', 1)?.weight).toBe(1)
+    expect(compaction.currentEngine.archivedTurns('recall-session')).toEqual([1, 2])
+    const beforeText = compaction.currentEngine.summaryOf('recall-session', 1)?.text
+    const beforeCheckpoint = compaction.currentEngine.renderCheckpoint('recall-session')
+    expect(compaction.currentEngine.recallCount('recall-session', 1)).toBe(0)
 
-    // Before any read-back, neither archived turn stands out.
-    const before = compaction.currentEngine.libraryVolumes('boost-session')[0]
-    expect(before?.highlights.every(highlight => highlight.weight === 1)).toBe(true)
-
-    // Model calls get_turn_raw for turn 1 inside turn 3 (real tool pipeline + tool step).
+    // Model calls get_turn_raw for turn 1 inside a real tool step.
     beginTurn(session, 4)
     await runPreStep(ctx, agent, 4)
-    const raw = await executeToolStep(ctx, agent, 4, 1, 'call-raw-1', 'get_turn_raw', { turn_id: 1, offset: 1, limit: 20 })
+    const prefixBeforeRead = compaction.currentEngine.renderCheckpoint('recall-session')
+    const raw = await executeToolStep(ctx, agent, 4, 1, 'call-raw-1', 'get_turn_raw', { turn_id: 1 })
     expect(raw.isError).toBe(false)
     expect(raw.text).toContain('[turn 1 raw')
     expect(raw.text).toContain('USER:')
     expect(raw.text).toContain('retry storm')
     expect(raw.text).toContain('ASSISTANT:')
+    // The read itself changed no byte of the resident prefix.
+    expect(compaction.currentEngine.renderCheckpoint('recall-session')).toBe(prefixBeforeRead)
     finishTurn(session, 4, 2, 'continuing <turn_index>resumed retry storm work</turn_index>')
 
-    // Mechanical boost: read count +1, weight 1 -> 2, idle reset.
-    const boosted = compaction.currentEngine.summaryOf('boost-session', 1)
-    expect(boosted?.readCount).toBe(1)
-    expect(boosted?.weight).toBe(2)
-
-    // The boosted turn now leads the volume highlights.
-    const after = compaction.currentEngine.libraryVolumes('boost-session')[0]
-    expect(after?.highlights[0]?.turnId).toBe(1)
-    expect(after?.highlights[0]?.weight).toBe(2)
-
-    // Reading the same turn again raises it further, capped at maxWeight.
-    for (let index = 0; index < 6; index += 1) compaction.currentEngine.readBack('boost-session', 1)
-    expect(compaction.currentEngine.summaryOf('boost-session', 1)?.weight).toBe(5)
+    // Recall count moved; the frozen summary text did not.
+    expect(compaction.currentEngine.recallCount('recall-session', 1)).toBe(1)
+    expect(compaction.currentEngine.summaryOf('recall-session', 1)?.recallCount).toBe(1)
+    expect(compaction.currentEngine.summaryOf('recall-session', 1)?.text).toBe(beforeText)
+    // The new checkpoint carries the same static head and every earlier summary
+    // tag line byte-for-byte, in the same order, with the new tag appended.
+    const afterCheckpoint = compaction.currentEngine.renderCheckpoint('recall-session')
+    const headOf = (text: string): string => text.slice(0, text.indexOf('<immutable_turn_summaries>'))
+    expect(headOf(afterCheckpoint)).toBe(headOf(beforeCheckpoint))
+    const tagsOf = (text: string): string[] => text.split('\n').filter(line => line.startsWith('<turn_summary '))
+    const beforeTags = tagsOf(beforeCheckpoint)
+    const afterTags = tagsOf(afterCheckpoint)
+    expect(afterTags.slice(0, beforeTags.length)).toEqual(beforeTags)
+    expect(afterTags.length).toBe(beforeTags.length + 1)
+    expect(beforeCheckpoint).not.toContain('[weight')
+    expect(beforeCheckpoint).not.toContain('recall')
   })
 
-  it('a filtered open_library query boosts every matched archived turn', async () => {
-    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'open-boost')
+  it('a successful get_turn_raw writes a code-authored [回读: Turn N] anchor into the next frozen summary', async () => {
+    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 200 }, 'anchor-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>the retry storm root cause</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>the fix landed</turn_index>' })
+
+    // Turn 3 reads turn 1 back, then turn 3 freezes once a 4th turn arrives.
+    beginTurn(session, 3)
+    await runPreStep(ctx, agent, 3)
+    const raw = await executeToolStep(ctx, agent, 3, 1, 'call-raw-1', 'get_turn_raw', { turn_id: 1 })
+    expect(raw.isError).toBe(false)
+    finishTurn(session, 3, 2, 'continuing <turn_index>resumed after reading the storm</turn_index>')
+
+    // Turn 4 starts and ends so the rolling window archives turn 3.
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    finishTurn(session, 4, 1, 'four <turn_index>fourth turn summary</turn_index>')
+
+    const summary = compaction.currentEngine.summaryOf('anchor-session', 3)
+    expect(summary?.archived).toBe(true)
+    expect(summary?.text.startsWith('[回读: Turn 1]')).toBe(true)
+    expect(summary?.recalledTurnIds).toEqual([1])
+    expect(compaction.currentEngine.renderCheckpoint('anchor-session')).toContain('[回读: Turn 1] resumed after reading the storm')
+  })
+})
+
+describe('mechanical recall: open_library ranks its own output by recall', () => {
+  it('a read-back turn sorts first in open_library output, while the resident prefix ignores it', async () => {
+    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'order-session')
     const { ctx, session, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
 
     await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>parser refactor plan alpha</turn_index>' })
     await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>parser rewrite beta</turn_index>' })
-    await simulateTurn(ctx, agent, 3, { reply: 'three <turn_index>unrelated css fix</turn_index>' })
-    // turns 1,2 archived (rolling hotWindowTurns=1); turn 3 hot.
-    expect(compaction.currentEngine.archivedTurns('open-boost')).toEqual([1, 2])
+    await simulateTurn(ctx, agent, 3, { reply: 'three <turn_index>parser tests gamma</turn_index>' })
 
-    beginTurn(session, 4)
-    await runPreStep(ctx, agent, 4)
-    const opened = await executeToolStep(ctx, agent, 4, 1, 'call-open', 'open_library', { keyword: 'parser' })
-    expect(opened.isError).toBe(false)
-    expect(opened.text).toContain('Matched archived turns: 2')
-    expect(opened.text).toContain('turn 1')
-    expect(opened.text).toContain('turn 2')
-    finishTurn(session, 4, 2, 'done <turn_index>finished turn 4</turn_index>')
+    // Archive and pack into a library.
+    compaction.currentEngine.overflow('order-session', 'manual', 0)
+    compaction.markPending('order-session', [1, 2, 3])
+    compaction.flushPending(session)
+    compaction.currentEngine.packLibrary('order-session')
+    const beforePrefix = compaction.currentEngine.renderCheckpoint('order-session')
 
-    expect(compaction.currentEngine.summaryOf('open-boost', 1)?.weight).toBe(2)
-    expect(compaction.currentEngine.summaryOf('open-boost', 1)?.readCount).toBe(1)
-    expect(compaction.currentEngine.summaryOf('open-boost', 2)?.weight).toBe(2)
-    expect(compaction.currentEngine.summaryOf('open-boost', 2)?.readCount).toBe(1)
-
-    // An unfiltered overview (no keyword, no range) is not a read-back: no boost.
-    const overview = await executeToolStep(ctx, agent, 5, 1, 'call-open-all', 'open_library', {})
-    expect(overview.isError).toBe(false)
-    expect(compaction.currentEngine.summaryOf('open-boost', 1)?.weight).toBe(2)
-  })
-
-  it('open_library turn_range selects and boosts only the turns in range', async () => {
-    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'range-boost')
-    const { ctx, agent } = harness
-    const compaction = ctx.compaction as IndexContextCompactionEngine
-    for (let turn = 1; turn <= 4; turn += 1) {
-      await simulateTurn(ctx, agent, turn, { reply: `r${turn} <turn_index>turn ${turn} summary</turn_index>` })
+    // Read turn 2 several times through real get_turn_raw calls.
+    for (let round = 0; round < 3; round += 1) {
+      await executeToolStep(ctx, agent, 4, round + 1, `call-raw-2-${round}`, 'get_turn_raw', { turn_id: 2 })
     }
-    // turns 1-3 archived, turn 4 hot.
-    beginTurn(harness.session, 5)
+    expect(compaction.currentEngine.recallCount('order-session', 2)).toBe(3)
+    // The resident prefix is byte-identical after three reads.
+    expect(compaction.currentEngine.renderCheckpoint('order-session')).toBe(beforePrefix)
+
+    // open_library ranks by recall: turn 2 first.
+    beginTurn(session, 5)
     await runPreStep(ctx, agent, 5)
-    const opened = await executeToolStep(ctx, agent, 5, 1, 'call-range', 'open_library', { turn_range: '2-3' })
-    expect(opened.text).toContain('Matched archived turns: 2')
-    expect(compaction.currentEngine.summaryOf('range-boost', 2)?.weight).toBe(2)
-    expect(compaction.currentEngine.summaryOf('range-boost', 3)?.weight).toBe(2)
-    expect(compaction.currentEngine.summaryOf('range-boost', 1)?.weight).toBe(1)
-  })
-})
-
-describe('bidirectional weights: decay sinks untouched turns', () => {
-  it('a cold turn decays to weight 0, leaves the directory highlights, and is still retrievable', async () => {
-    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'decay-session')
-    const { ctx, session, agent } = harness
-    const compaction = ctx.compaction as IndexContextCompactionEngine
-
-    await simulateTurn(ctx, agent, 1, {
-      userText: 'cold turn one',
-      reply: 'cold <turn_index>cold unique keyword zygote</turn_index>',
-    })
-    // Ten more untouched turns: turn 1 hits the grace window and decays to 0.
-    for (let turn = 2; turn <= 11; turn += 1) {
-      await simulateTurn(ctx, agent, turn, { reply: `r${turn} <turn_index>filler summary ${turn}</turn_index>` })
-    }
-    const cold = compaction.currentEngine.summaryOf('decay-session', 1)
-    expect(cold?.archived).toBe(true)
-    expect(cold?.weight).toBe(0)
-    expect(cold?.idleTurns).toBeGreaterThanOrEqual(0)
-
-    // Sinks out of the Tier-1 directory highlights...
-    const volumes = compaction.currentEngine.libraryVolumes('decay-session')
-    const highlighted = volumes.flatMap(volume => volume.highlights.map(highlight => highlight.turnId))
-    expect(highlighted).not.toContain(1)
-
-    // ...but the raw turn is still losslessly in the cold ledger and searchable.
-    const recovered = compaction.currentEngine.getTurnRaw('decay-session', 1, { offset: 1, limit: 40 })
-    expect(recovered?.text).toContain('cold unique keyword zygote')
-    const found = compaction.currentEngine.openLibrary('decay-session', { keyword: 'zygote' })
-    expect(found.matchedTurnIds).toEqual([1])
-    // Reading it again revives the weight (0 -> 1).
-    expect(compaction.currentEngine.summaryOf('decay-session', 1)?.weight).toBe(1)
+    const opened = await executeToolStep(ctx, agent, 5, 1, 'call-open', 'open_library', { library_id: 'lib_1-3' })
+    expect(opened.isError).toBe(false)
+    expect(opened.text).toContain('Library lib_1-3 · turns 1-3')
+    expect(opened.text).toContain('most recalled first')
+    expect(opened.text).toContain('recalled 3x')
+    expect(opened.text.indexOf('turn 2')).toBeLessThan(opened.text.indexOf('turn 1'))
+    // Reading the library is itself a read-back: its turns gain recall.
+    expect(compaction.currentEngine.recallCount('order-session', 1)).toBeGreaterThanOrEqual(1)
   })
 
-  it('a boosted turn stays visible far longer than an untouched sibling', async () => {
-    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'decay-compare')
+  it('pack prompt weights list the most recalled turns first', async () => {
+    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'pack-weights')
     const { ctx, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
     for (let turn = 1; turn <= 3; turn += 1) {
       await simulateTurn(ctx, agent, turn, { reply: `r${turn} <turn_index>summary ${turn}</turn_index>` })
     }
-    // Turns 1 and 2 are archived. Boost turn 1 four times => weight 5.
-    for (let index = 0; index < 4; index += 1) compaction.currentEngine.readBack('decay-compare', 1)
-    expect(compaction.currentEngine.summaryOf('decay-compare', 1)?.weight).toBe(5)
-    expect(compaction.currentEngine.summaryOf('decay-compare', 2)?.weight).toBe(1)
-    // Advance 5 untouched turns: turn 2 decays to 0, turn 1 only loses some weight.
-    for (let turn = 4; turn <= 8; turn += 1) {
-      await simulateTurn(ctx, agent, turn, { reply: `r${turn} <turn_index>summary ${turn}</turn_index>` })
-    }
-    const one = compaction.currentEngine.summaryOf('decay-compare', 1)
-    const two = compaction.currentEngine.summaryOf('decay-compare', 2)
-    expect(two?.weight).toBe(0)
-    expect(one?.weight).toBeGreaterThan(two?.weight ?? 0)
-    // The prioritized directory keeps the higher-weight turn in highlights.
-    const titles = compaction.currentEngine.libraryVolumes('decay-compare').flatMap(volume => volume.highlights.map(h => h.turnId))
-    expect(titles).toContain(1)
-    expect(titles).not.toContain(2)
+    expect(compaction.currentEngine.renderPackWeights('pack-weights')).toBe('')
+    compaction.currentEngine.readBack('pack-weights', 2)
+    compaction.currentEngine.readBack('pack-weights', 2)
+    compaction.currentEngine.readBack('pack-weights', 3)
+    const weights = compaction.currentEngine.renderPackWeights('pack-weights')
+    expect(weights).toContain('Turn 2 (被回读 2次)')
+    expect(weights).toContain('Turn 3 (被回读 1次)')
+    expect(weights.indexOf('Turn 2')).toBeLessThan(weights.indexOf('Turn 3'))
   })
 })
 
-describe('bidirectional weights: tool outputs feed the cold ledger too', () => {
+describe('mechanical recall: tool outputs feed the cold ledger too', () => {
   it('an archived giant tool output is kept in the raw turn record', async () => {
     const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'raw-tool-session')
     const { ctx, agent } = harness

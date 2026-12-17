@@ -1,66 +1,51 @@
 /**
  * Pure, Cordis-free type vocabulary for the two-tier indexed context engine.
  *
+ * The two tiers are fixed and must never be inverted:
+ * - **Tier-1** is a single-turn summary. It is generated once, is read-only, and
+ *   once frozen into the resident prefix it is never rewritten or reordered.
+ * - **Tier-2** is a library: a high-density, name-carrying digest of many Tier-1
+ *   summaries. It has **no parent directory** — libraries only merge sideways.
+ *
  * Nothing in `src/core` imports `@deepseek-ai/cordis` or any dsh runtime
- * package, so the engine can be unit tested on its own and ported to another
- * harness later.
+ * package, so the engine can be unit tested on its own and ported later.
  *
  * @module dsh-plugin-index-context/core/types
  */
 
-/** Archival rhythm: `freeze` batches archives to protect the KV prefix; `rolling` slides every turn. */
+/** Archival rhythm: `freeze` batches to protect the KV prefix; `rolling` slides every turn. */
 export type IndexMode = 'freeze' | 'rolling'
 
 /** Why a set of turns left the hot window. */
-export type ArchiveReason = 'rolling' | 'freeze' | 'overflow' | 'pressure' | 'manual' | 'region'
+export type ArchiveReason = 'rolling' | 'freeze' | 'overflow' | 'manual' | 'region'
 
-/** Caller supplied knobs. The plugin exposes `hotWindowTurns` / `overflowKeepTurns` / `indexMaxChars`. */
+/** Caller supplied knobs. */
 export interface IndexContextOptions {
   /** `freeze` (default) keeps the prefix byte-stable and archives in batches; `rolling` archives the oldest turn each turn. */
   mode?: IndexMode
   /**
-   * Number of recent turns kept in full fidelity by the hot window; also the
-   * batch threshold basis in `freeze` mode. The plugin config field is named
-   * `hotWindowTurns` and maps onto this engine option.
+   * Number of verbatim turns retained in the hot window. In `freeze` mode the
+   * hot window holds up to `2n - 1` turns and freezes the oldest `n` in one shot
+   * when it is full, so the prefix only changes every `n` turns.
    */
-  freezeTurns?: number
+  hotWindowTurns?: number
   /** Hard character budget for one immutable turn summary. */
   indexMaxChars?: number
-  /**
-   * Newest hot turns retained verbatim when a context-pressure or `/compact`
-   * event forces the whole window into the cold ledger. Defaults to 0, which
-   * archives everything in one shot.
-   */
-  overflowKeepTurns?: number
   /** Tool outputs whose UTF-8 size exceeds this many bytes are archived to disk. Defaults to 2048 (2 KiB). */
   toolOutputMaxBytes?: number
-  /** Turns an archived summary must stay unread before its weight decays by one. Defaults to 2. */
-  decayGraceTurns?: number
-  /** Upper bound for mechanical weight. Defaults to 5. */
-  maxWeight?: number
-  /** Weight assigned to a freshly archived summary. Defaults to 1. */
-  initialWeight?: number
-  /** Turns per Tier-1 library volume. Defaults to 5. */
-  volumeSize?: number
 }
 
 /** Validated, fully defaulted engine options. */
 export interface ResolvedIndexContextOptions {
   readonly mode: IndexMode
-  readonly freezeTurns: number
+  readonly hotWindowTurns: number
   readonly indexMaxChars: number
-  readonly overflowKeepTurns: number
   readonly toolOutputMaxBytes: number
-  readonly decayGraceTurns: number
-  readonly maxWeight: number
-  readonly initialWeight: number
-  readonly volumeSize: number
 }
 
 export const DEFAULT_TOOL_OUTPUT_MAX_BYTES = 2048
-export const DEFAULT_FREEZE_TURNS = 4
+export const DEFAULT_HOT_WINDOW_TURNS = 4
 export const DEFAULT_INDEX_MAX_CHARS = 200
-export const DEFAULT_OVERFLOW_KEEP_TURNS = 0
 
 /**
  * Resolve and validate engine options.
@@ -73,32 +58,17 @@ export function resolveIndexContextOptions(options: IndexContextOptions = {}): R
   if (mode !== 'freeze' && mode !== 'rolling') {
     throw new Error(`index-context: mode must be "freeze" or "rolling" (got ${String(mode)})`)
   }
-  const freezeTurns = options.freezeTurns ?? DEFAULT_FREEZE_TURNS
+  const hotWindowTurns = options.hotWindowTurns ?? DEFAULT_HOT_WINDOW_TURNS
   const indexMaxChars = options.indexMaxChars ?? DEFAULT_INDEX_MAX_CHARS
-  const overflowKeepTurns = options.overflowKeepTurns ?? DEFAULT_OVERFLOW_KEEP_TURNS
   const toolOutputMaxBytes = options.toolOutputMaxBytes ?? DEFAULT_TOOL_OUTPUT_MAX_BYTES
-  const decayGraceTurns = options.decayGraceTurns ?? 2
-  const maxWeight = options.maxWeight ?? 5
-  const initialWeight = options.initialWeight ?? 1
-  const volumeSize = options.volumeSize ?? 5
-  assertIntegerRange('freezeTurns', freezeTurns, 0, 10_000)
+  assertIntegerRange('hotWindowTurns', hotWindowTurns, 1, 10_000)
   assertIntegerRange('indexMaxChars', indexMaxChars, 16, 100_000)
-  assertIntegerRange('overflowKeepTurns', overflowKeepTurns, 0, 10_000)
   assertIntegerRange('toolOutputMaxBytes', toolOutputMaxBytes, 256, 100_000_000)
-  assertIntegerRange('decayGraceTurns', decayGraceTurns, 0, 10_000)
-  assertIntegerRange('maxWeight', maxWeight, 1, 1_000)
-  assertIntegerRange('initialWeight', initialWeight, 0, maxWeight)
-  assertIntegerRange('volumeSize', volumeSize, 1, 1_000)
   return Object.freeze({
     mode,
-    freezeTurns,
+    hotWindowTurns,
     indexMaxChars,
-    overflowKeepTurns,
     toolOutputMaxBytes,
-    decayGraceTurns,
-    maxWeight,
-    initialWeight,
-    volumeSize,
   })
 }
 
@@ -106,6 +76,22 @@ function assertIntegerRange(name: string, value: number, min: number, max: numbe
   if (!Number.isInteger(value) || value < min || value > max) {
     throw new Error(`index-context: ${name} (${String(value)}) must be an integer in [${min}, ${max}]`)
   }
+}
+
+/**
+ * The hot-window capacity of a mode.
+ *
+ * `freeze` holds `2n - 1` verbatim turns: it fills to one short of twice the
+ * batch size, then freezes the oldest `n` at once, leaving `n - 1` behind. That
+ * is the largest window whose growth still only moves the prefix once per `n`
+ * turns. `rolling` keeps a flat `n`.
+ *
+ * @param options - resolved options.
+ * @returns the verbatim turn capacity.
+ */
+export function hotWindowCapacity(options: ResolvedIndexContextOptions): number {
+  const n = options.hotWindowTurns
+  return options.mode === 'rolling' ? n : 2 * n - 1
 }
 
 /** One ordered entry of a turn's lossless raw transcript (cold ledger view). */
@@ -140,9 +126,14 @@ export interface RawTurnRecord {
    * model already saw is lost.
    */
   readonly partial?: true
+  /**
+   * Turn ids this turn read back through a retrieval tool, captured mechanically
+   * by the adapter. Rendered as a `[Recalled: Turn N]` anchor on the summary.
+   */
+  readonly recalledTurnIds?: readonly number[]
 }
 
-/** Immutable public view of one turn's Tier-2 summary and its mechanical counters. */
+/** Immutable public view of one turn's Tier-1 summary and its recall counters. */
 export interface TurnSummary {
   readonly turnId: number
   /** Frozen summary body: never rewritten after archival. */
@@ -152,25 +143,28 @@ export interface TurnSummary {
   readonly keywords: readonly string[]
   readonly chars: number
   readonly archived: boolean
-  readonly weight: number
-  readonly readCount: number
-  readonly idleTurns: number
+  /** Turns this summary records as read back, ascending. */
+  readonly recalledTurnIds: readonly number[]
+  /** Mechanical read counter, stored on disk only and never printed in the prefix. */
+  readonly recallCount: number
 }
 
-/** One highlighted key point inside a Tier-1 volume. */
-export interface LibraryHighlight {
-  readonly turnId: number
-  readonly weight: number
-  readonly text: string
-}
-
-/** One volume of the Tier-1 library directory. */
-export interface LibraryVolume {
-  readonly volume: number
+/** One Tier-2 library: a named digest of a contiguous Tier-1 range. */
+export interface LibraryRecord {
+  /** Stable identity, e.g. `lib_1-8`. */
+  readonly libraryId: string
+  /** High-density library name; this is what the resident prefix shows. */
+  readonly name: string
+  /** First covered turn id. */
   readonly from: number
+  /** Last covered turn id. */
   readonly to: number
-  readonly topic: string
-  readonly highlights: readonly LibraryHighlight[]
+  /** Turn ids folded into this library, ascending. */
+  readonly turnIds: readonly number[]
+  /** Total mechanical recall count of the folded turns. */
+  readonly recallCount: number
+  /** When the library was packed (diagnostics only, never rendered in the prefix). */
+  readonly packedAt: number
 }
 
 /** Outcome of the deterministic archive-decision function. */
@@ -181,8 +175,14 @@ export interface ArchiveDecision {
 
 /** Parameters for `open_library`. */
 export interface LibraryQuery {
-  readonly keyword?: string
-  readonly turnRange?: string
+  readonly libraryId?: string
+}
+
+/** Result of one `open_library` call. */
+export interface LibraryOpenResult {
+  readonly text: string
+  readonly libraryId?: string
+  readonly matchedTurnIds: readonly number[]
 }
 
 /** Result of a paginated cold-ledger raw turn read. */

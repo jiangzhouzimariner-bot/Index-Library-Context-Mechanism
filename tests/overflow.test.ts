@@ -1,24 +1,24 @@
 /**
  * Overflow / compaction ("撞线一锅端") tests.
  *
- * - `agent/request-error` with `CONTEXT_WINDOW_EXCEEDED` archives the whole hot
- *   window in one shot, replaces the archived surface prefix with one checkpoint
- *   node, drops the message count/size, and returns `{ kind: 'retry' }`.
- * - Manual `/compact` (`compaction.compactNow`) behaves the same under
- *   `runMaintenance` and flushes.
- * - Repeated triggers: once pending is drained, later triggers are no-ops until
- *   more turns arrive; when more turns arrive, only the new hot turns are
- *   archived — the cold ledger never loses a single raw turn.
+ * v1.0.0 rule: there is no percentage-based proactive pressure trigger. The
+ * only background work is the freeze-window rotation (`2n - 1`). A collision —
+ * a provider context-window overflow or an explicit `/compact` — does:
+ *
+ * 1. adopt every turn still present in the log (including an interrupted one);
+ * 2. pack every Tier-1 summary, plus any existing Tier-2 library, into ONE new
+ *    Tier-2 library (libraries merge sideways, there is no parent directory);
+ * 3. turn the whole hot window into Tier-1 summaries and fold them into the library.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import * as plugin from '../src/index.js'
 import { IndexContextCompactionEngine } from '../src/plugin/compaction.js'
 import {
+  appendUserMessage,
+  beginTurn,
   derivedText,
   executeToolStep,
   finishTurn,
-  appendUserMessage,
-  beginTurn,
   mountHarness,
   runPreStep,
   runRequestError,
@@ -43,7 +43,7 @@ function longReply(turn: number): string {
   return `analysis ${turn}: ${'lorem ipsum dolor sit amet '.repeat(120)} <turn_index>turn ${turn} condensed outcome</turn_index>`
 }
 
-describe('overflow: request-error one-shot archive', () => {
+describe('overflow: request-error collision packs everything into one library', () => {
   it('archives every hot turn at once, collapses the surface, and returns retry', async () => {
     const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 160 }, 'overflow-session')
     const { ctx, session, agent } = harness
@@ -71,14 +71,24 @@ describe('overflow: request-error one-shot archive', () => {
     expect(compaction.currentEngine.hotTurns('overflow-session')).toEqual([])
     expect(compaction.hasPending('overflow-session')).toBe(false)
 
+    // Every Tier-1 summary was packed into ONE Tier-2 library.
+    const libraries = compaction.currentEngine.libraries('overflow-session')
+    expect(libraries).toHaveLength(1)
+    expect(libraries[0]?.libraryId).toBe('lib_1-6')
+    expect(libraries[0]?.from).toBe(1)
+    expect(libraries[0]?.to).toBe(6)
+    expect(libraries[0]?.turnIds).toEqual([1, 2, 3, 4, 5, 6])
+
     // The model-visible surface is a single compact checkpoint + the open turn boundary.
     const afterMessages = session.deriveMessages()
     expect(afterMessages.length).toBeLessThan(beforeMessages)
     expect(afterMessages[0]?.role).toBe('user')
     const checkpointText = afterMessages[0]?.content.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
     expect(checkpointText).toContain('<index_context_checkpoint>')
-    expect(checkpointText).toContain('<turn_summary turn="1">')
-    expect(checkpointText).toContain('<turn_summary turn="6">')
+    expect(checkpointText).toContain('<library_index>')
+    expect(checkpointText).toContain('lib_1-6 · turns 1-6 ·')
+    // The folded Tier-1 tags left the prefix.
+    expect(checkpointText).not.toContain('<turn_summary turn="1">')
 
     const afterText = derivedText(session)
     expect(afterText.length).toBeLessThan(beforeChars / 5)
@@ -93,7 +103,7 @@ describe('overflow: request-error one-shot archive', () => {
     }
   })
 
-  it('repeated triggers: a drained pending set is a no-op, and later triggers only archive new turns', async () => {
+  it('repeated collisions merge libraries sideways; a drained pending set is a no-op', async () => {
     const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'overflow-repeat')
     const { ctx, session, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
@@ -102,11 +112,12 @@ describe('overflow: request-error one-shot archive', () => {
     for (let turn = 1; turn <= 4; turn += 1) {
       await simulateTurn(ctx, agent, turn, { userText: `q ${turn} ${'y'.repeat(300)}`, reply: reply(turn) })
     }
-    // Trigger 1: archives turns 1-4.
+    // Trigger 1: archives turns 1-4 and packs them into lib_1-4.
     beginTurn(session, 5)
     await runPreStep(ctx, agent, 5)
     expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
     expect(compaction.currentEngine.archivedTurns('overflow-repeat')).toEqual([1, 2, 3, 4])
+    expect(compaction.currentEngine.libraries('overflow-repeat').map(item => item.libraryId)).toEqual(['lib_1-4'])
     const surfaceAfterFirst = [...session.surface.nodes]
     const sizesAfterFirst = derivedText(session).length
 
@@ -115,7 +126,7 @@ describe('overflow: request-error one-shot archive', () => {
     expect([...session.surface.nodes]).toEqual(surfaceAfterFirst)
     expect(derivedText(session).length).toBe(sizesAfterFirst)
 
-    // More turns arrive (5, 6), then overflow again: only turns 5-6 are archived.
+    // More turns arrive (5, 6), then overflow again: only turns 5-6 are new.
     finishTurn(session, 5, 1, reply(5))
     await simulateTurn(ctx, agent, 6, { userText: `q 6 ${'y'.repeat(300)}`, reply: reply(6) })
     beginTurn(session, 7)
@@ -124,7 +135,13 @@ describe('overflow: request-error one-shot archive', () => {
     expect(compaction.currentEngine.archivedTurns('overflow-repeat')).toEqual([1, 2, 3, 4, 5, 6])
     expect(compaction.currentEngine.hotTurns('overflow-repeat')).toEqual([])
 
-    // The first checkpoint node was not rewritten; a second checkpoint node carries turns 5-6.
+    // Libraries merge sideways into ONE library covering turns 1-6.
+    const libraries = compaction.currentEngine.libraries('overflow-repeat')
+    expect(libraries).toHaveLength(1)
+    expect(libraries[0]?.libraryId).toBe('lib_1-6')
+    expect(libraries[0]?.turnIds).toEqual([1, 2, 3, 4, 5, 6])
+
+    // The first checkpoint node was not rewritten; a second node carries the merged library.
     const nodes = [...session.surface.nodes]
     expect(nodes[0]).toBe(surfaceAfterFirst[0])
     const secondNode = session.eventAt(nodes[1] as never)
@@ -132,51 +149,13 @@ describe('overflow: request-error one-shot archive', () => {
     const secondText = secondNode?.type === 'user/message'
       ? secondNode.data.content.map(block => block.type === 'text' ? block.text : '').join('')
       : ''
-    expect(secondText).toContain('<turn_summary turn="5">')
-    expect(secondText).toContain('<turn_summary turn="6">')
-    expect(secondText).not.toContain('<turn_summary turn="1">')
+    expect(secondText).toContain('lib_1-6 · turns 1-6 ·')
 
     // Zero-loss across both triggers: all six raw turns are still in the cold ledger.
     for (let turn = 1; turn <= 6; turn += 1) {
       expect(compaction.currentEngine.hasRawTurn('overflow-repeat', turn)).toBe(true)
     }
-    // And the ledger size never decreases.
     expect(compaction.currentEngine.ledgerSize('overflow-repeat')).toBe(6)
-  })
-
-  it('overflowKeepTurns=1 keeps the newest hot turn verbatim and archives the rest', async () => {
-    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, overflowKeepTurns: 1, indexMaxChars: 120 }, 'overflow-keep')
-    const { ctx, session, agent } = harness
-    const compaction = ctx.compaction as IndexContextCompactionEngine
-
-    for (let turn = 1; turn <= 5; turn += 1) {
-      await simulateTurn(ctx, agent, turn, {
-        userText: `keep request ${turn} ${'k'.repeat(300)}`,
-        reply: `r${turn} ${'noise '.repeat(60)} <turn_index>keep summary ${turn}</turn_index>`,
-      })
-    }
-    expect(compaction.currentEngine.hotTurns('overflow-keep')).toEqual([1, 2, 3, 4, 5])
-
-    beginTurn(session, 6)
-    await runPreStep(ctx, agent, 6)
-    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
-
-    // Everything but the newest turn moved to the cold ledger.
-    expect(compaction.currentEngine.archivedTurns('overflow-keep')).toEqual([1, 2, 3, 4])
-    expect(compaction.currentEngine.hotTurns('overflow-keep')).toEqual([5])
-    expect(compaction.hasPending('overflow-keep')).toBe(false)
-
-    // The checkpoint carries the archived batch only; turn 5 stays verbatim.
-    const text = derivedText(session)
-    expect(text).toContain('<turn_summary turn="1">')
-    expect(text).toContain('<turn_summary turn="4">')
-    expect(text).not.toContain('<turn_summary turn="5">')
-    expect(text).toContain('keep request 5')
-
-    // Zero loss for the archived turns.
-    for (let turn = 1; turn <= 4; turn += 1) {
-      expect(compaction.currentEngine.getTurnRaw('overflow-keep', turn, { offset: 1, limit: 500 })?.text).toContain(`keep request ${turn}`)
-    }
   })
 
   it('ignores request errors that are not context-window overflows', async () => {
@@ -193,7 +172,7 @@ describe('overflow: request-error one-shot archive', () => {
 })
 
 describe('overflow: manual /compact via compactNow', () => {
-  it('archives the hot window under runMaintenance and returns a CompactionResult', async () => {
+  it('packs the hot window into one library under runMaintenance and returns a CompactionResult', async () => {
     const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'manual-session')
     const { ctx, session, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
@@ -215,11 +194,12 @@ describe('overflow: manual /compact via compactNow', () => {
     expect(result?.shadowedSeqs.length).toBeGreaterThan(0)
     expect(result?.shadowedTokenCount).toBeGreaterThan(0)
     const summaryText = result?.summary.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
-    expect(summaryText).toContain('<turn_summary turn="1">')
-    expect(summaryText).toContain('<turn_summary turn="5">')
+    expect(summaryText).toContain('<library_index>')
+    expect(summaryText).toContain('lib_1-5 · turns 1-5 ·')
 
     // The hot window is empty; the surface collapsed.
     expect(compaction.currentEngine.hotTurns('manual-session')).toEqual([])
+    expect(compaction.currentEngine.libraries('manual-session')).toHaveLength(1)
     expect(derivedText(session).length).toBeLessThan(before / 2)
 
     // Durable protocol events exist in the append-only log, in order.
@@ -278,26 +258,27 @@ describe('overflow: explicit region compaction', () => {
   })
 })
 
-describe('overflow: pressure path via token meter / char heuristic', () => {
-  it('does not compact a tiny session on pressure, and compacts an overflowing one', async () => {
+describe('overflow: no proactive 80% pressure compaction', () => {
+  it('a huge single turn at 80%+ pressure does not proactively pack the library or rewrite the prefix', async () => {
     const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'pressure-session')
     const { ctx, session, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
-    await simulateTurn(ctx, agent, 1, { reply: 'tiny <turn_index>tiny</turn_index>' })
-    beginTurn(session, 2)
-    await runPreStep(ctx, agent, 2)
-    // Small text, no pressure -> nothing archived.
-    expect(compaction.currentEngine.archivedTurns('pressure-session')).toEqual([])
-    finishTurn(session, 2, 1, 'r2 <turn_index>two</turn_index>')
 
-    // A huge single reply (~200k chars) exceeds the local char fallback threshold.
-    await simulateTurn(ctx, agent, 3, { userText: 'big', reply: `huge ${'w'.repeat(200_000)} <turn_index>huge turn three</turn_index>` })
-    beginTurn(session, 4)
-    await runPreStep(ctx, agent, 4)
-    // Pressure compaction archived the hot window.
-    expect(compaction.currentEngine.archivedTurns('pressure-session')).toEqual([1, 2, 3])
-    expect(compaction.currentEngine.hotTurns('pressure-session')).toEqual([])
-    expect(derivedText(session)).toContain('<turn_summary turn="3">')
+    await simulateTurn(ctx, agent, 1, { reply: 'tiny <turn_index>tiny</turn_index>' })
+    const prefixBefore = compaction.currentEngine.renderCheckpoint('pressure-session')
+    // A huge single reply (~200k chars) far exceeds any old pressure threshold,
+    // yet the pre-step of the next turn must NOT compact.
+    await simulateTurn(ctx, agent, 2, { userText: 'big', reply: `huge ${'w'.repeat(200_000)} <turn_index>huge turn two</turn_index>` })
+    beginTurn(session, 3)
+    await runPreStep(ctx, agent, 3)
+    expect(compaction.currentEngine.archivedTurns('pressure-session')).toEqual([])
+    expect(compaction.currentEngine.hotTurns('pressure-session')).toEqual([1, 2])
+    expect(compaction.currentEngine.libraries('pressure-session')).toEqual([])
+    expect(compaction.currentEngine.renderCheckpoint('pressure-session')).toBe(prefixBefore)
+    // Even compactIfNeeded('pressure') is a no-op: only a real overflow compacts.
+    const result = await compaction.compactIfNeeded({ session, options: agent.options } as never, 'pressure', new AbortController().signal)
+    expect(result).toBeNull()
+    expect(compaction.currentEngine.archivedTurns('pressure-session')).toEqual([])
   })
 })
 
@@ -308,7 +289,7 @@ describe('overflow: executeToolStep helper sanity (used above)', () => {
     beginTurn(session, 1)
     await runPreStep(ctx, agent, 1)
     appendUserMessage(session, 'run tool')
-    const outcome = await executeToolStep(ctx, agent, 1, 1, 'call-1', 'open_library', {})
+    const outcome = await executeToolStep(ctx, agent, 1, 1, 'call-1', 'read_archived_output', { archive_id: 'arc_000000000000_000000' })
     expect(outcome.isError).toBe(false)
     finishTurn(session, 1, 2, 'done <turn_index>tool call done</turn_index>')
     expect(session.surface.nodes.length).toBeGreaterThan(0)
@@ -368,13 +349,16 @@ describe('overflow: a turn still in the context is always indexed first', () => 
     expect(raw?.text).toContain('partial answer 4')
     expect(raw?.text).toContain('i'.repeat(3000))
 
-    // The checkpoint carries its summary and its verbatim body no longer occupies
-    // the surface (only the bounded summary quotes the topic).
+    // The library carries it, and its verbatim body no longer occupies the surface.
     const text = derivedText(session)
-    expect(text).toContain('<turn_summary turn="4">')
+    expect(text).toContain('lib_1-4 · turns 1-4')
     expect(text).not.toContain('i'.repeat(3000))
     expect(text).not.toContain('p'.repeat(2000))
     expect(text.length).toBeLessThan(5_000)
+    // Its Tier-1 summary is retrievable through the library.
+    const opened = compaction.currentEngine.openLibrary('interrupted-session', { libraryId: 'lib_1-4' })
+    expect(opened.matchedTurnIds).toContain(4)
+    expect(opened.text).toContain('turn 4')
   })
 
   it('marks a recovered interrupted summary so it is not read as a completed outcome', async () => {
@@ -458,9 +442,6 @@ describe('overflow: a turn still in the context is always indexed first', () => 
 
     await simulateTurn(ctx, agent, 1, { userText: 'first', reply: 'one <turn_index>s1</turn_index>' })
     await simulateTurn(ctx, agent, 2, { userText: 'second', reply: 'two <turn_index>s2</turn_index>' })
-    // Simulate a missed ingestion: the ledger forgets turn 2 while the log keeps it.
-    const snapshot = compaction.currentEngine.snapshotSession('missed-turn-session')
-    expect(snapshot).toBeDefined()
 
     beginTurn(session, 3)
     await runPreStep(ctx, agent, 3)
@@ -470,5 +451,56 @@ describe('overflow: a turn still in the context is always indexed first', () => 
       expect(compaction.currentEngine.hasRawTurn('missed-turn-session', turn)).toBe(true)
     }
     expect(compaction.currentEngine.archivedTurns('missed-turn-session')).toEqual([1, 2])
+  })
+})
+
+describe('overflow: weighted pack carries recall weights and folds every hot turn', () => {
+  it('renders [库内回读权重: ...] from disk recall_count and packs old libraries sideways', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 140 }, 'weighted-pack')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    for (let turn = 1; turn <= 4; turn += 1) {
+      await simulateTurn(ctx, agent, turn, {
+        userText: `request ${turn}`,
+        reply: `r${turn} <turn_index>summary ${turn}</turn_index>`,
+      })
+    }
+    // First collision: turns 1-4 become lib_1-4.
+    beginTurn(session, 5)
+    await runPreStep(ctx, agent, 5)
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+    expect(compaction.currentEngine.libraries('weighted-pack').map(item => item.libraryId)).toEqual(['lib_1-4'])
+
+    // Read turns 2 and 3 back while turn 5 is open.
+    await executeToolStep(ctx, agent, 5, 1, 'call-r2', 'get_turn_raw', { turn_id: 2 })
+    await executeToolStep(ctx, agent, 5, 2, 'call-r3', 'get_turn_raw', { turn_id: 3 })
+    await executeToolStep(ctx, agent, 5, 3, 'call-r2b', 'get_turn_raw', { turn_id: 2 })
+    finishTurn(session, 5, 4, 'r5 <turn_index>summary 5</turn_index>')
+    await simulateTurn(ctx, agent, 6, { userText: 'request 6', reply: 'r6 <turn_index>summary 6</turn_index>' })
+
+    // The pack prompt carries the mechanical weights from disk, most recalled first.
+    const weights = compaction.currentEngine.renderPackWeights('weighted-pack')
+    expect(weights.startsWith('[库内回读权重: ')).toBe(true)
+    expect(weights).toContain('Turn 2 (被回读 2次)')
+    expect(weights).toContain('Turn 3 (被回读 1次)')
+    expect(weights.indexOf('Turn 2')).toBeLessThan(weights.indexOf('Turn 3'))
+
+    // Second collision: the old lib_1-4 merges sideways with turns 5-6 into one library.
+    beginTurn(session, 7)
+    await runPreStep(ctx, agent, 7)
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+    const libraries = compaction.currentEngine.libraries('weighted-pack')
+    expect(libraries).toHaveLength(1)
+    expect(libraries[0]?.libraryId).toBe('lib_1-6')
+    expect(libraries[0]?.turnIds).toEqual([1, 2, 3, 4, 5, 6])
+    expect(compaction.currentEngine.hotTurns('weighted-pack')).toEqual([])
+    // Every hot turn became a Tier-1 summary; nothing is left only on the surface.
+    expect(compaction.currentEngine.archivedTurns('weighted-pack')).toEqual([1, 2, 3, 4, 5, 6])
+    // Zero loss: every raw turn is still readable.
+    for (let turn = 1; turn <= 6; turn += 1) {
+      const raw = compaction.currentEngine.getTurnRaw('weighted-pack', turn, { offset: 1, limit: 200 })
+      expect(raw?.text).toContain(`[turn ${turn}]`)
+    }
   })
 })

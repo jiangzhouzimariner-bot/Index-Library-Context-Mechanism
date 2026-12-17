@@ -1,14 +1,28 @@
 /**
- * Pure text views rendered by the engine: Tier-1 library directory, Tier-2
- * immutable summary blocks, the durable checkpoint message body, and compact
+ * Pure text views rendered by the engine: the byte-locked resident checkpoint,
+ * the Tier-2 library block, Tier-1 immutable turn-summary tags, and compact
  * placeholders for archived or folded tool outputs.
+ *
+ * The resident checkpoint has a fixed, strictly ordered layout. Everything
+ * before the hot window is append-only: the same archived turns always render
+ * to the same bytes, and a later batch only ever extends the previous text.
+ *
+ *   <index_context_checkpoint>
+ *   <library_index>             ← Tier-2 libraries (replaced only by a repack)
+ *   <immutable_turn_summaries>  ← Tier-1 summaries, ascending turn_id, append-only
+ *   <library_note>              ← static guidance, never varies
+ *   </index_context_checkpoint>
+ *
+ * No dynamic statistic (`archived turns: N`, `range`, `updated_at`, `[weight N]`)
+ * may appear before the summaries: any of them would change bytes that a KV
+ * cache has already stored.
  *
  * @module dsh-plugin-index-context/core/views
  */
 import { renderTurnSummaryTag } from './summarizer.js'
-import type { ArchivePage, ArchiveReason, LibraryVolume, TurnSummary } from './types.js'
+import type { ArchivePage, LibraryRecord, TurnSummary } from './types.js'
 
-/** One Tier-2 summary entry has these immutable content fields. */
+/** One Tier-1 summary entry as rendered into the immutable block. */
 export interface ImmutableSummaryView {
   readonly turnId: number
   readonly text: string
@@ -16,12 +30,36 @@ export interface ImmutableSummaryView {
   readonly frozenTag: string
 }
 
-/** Render a single immutable Tier-2 summary tag line. */
+/** Static opening marker of the resident checkpoint. Zero dynamic fields. */
+export const CHECKPOINT_OPEN = '<index_context_checkpoint>'
+/** Static closing marker of the resident checkpoint. */
+export const CHECKPOINT_CLOSE = '</index_context_checkpoint>'
+/** Static opening marker of the Tier-2 library block. */
+export const LIBRARY_OPEN = '<library_index>'
+/** Static closing marker of the Tier-2 library block. */
+export const LIBRARY_CLOSE = '</library_index>'
+/** Static opening marker of the Tier-1 immutable summary block. */
+export const SUMMARIES_OPEN = '<immutable_turn_summaries>'
+/** Static closing marker of the Tier-1 immutable summary block. */
+export const SUMMARIES_CLOSE = '</immutable_turn_summaries>'
+/** Static opening marker of the fixed guidance note. */
+export const NOTE_OPEN = '<library_note>'
+/** Static closing marker of the fixed guidance note. */
+export const NOTE_CLOSE = '</library_note>'
+
+/** Fixed guidance text: never varies with the archive state. */
+export const CHECKPOINT_NOTE = [
+  'Turns above were archived from the active hot window; each tag is a frozen Tier-1 summary that is never rewritten.',
+  'Full lossless raw records stay in the cold ledger: call `get_turn_raw` with a turn id, or `open_library` with a library id, to verify details before answering.',
+  'Turns after this checkpoint remain verbatim below.',
+].join('\n')
+
+/** Render a single immutable Tier-1 summary tag line. */
 export function renderFrozenSummaryTag(turnId: number, text: string): string {
   return renderTurnSummaryTag(turnId, text)
 }
 
-/** Shorten one summary text for the low-token Tier-1 directory. */
+/** Shorten one summary text for a library digest. */
 export function condenseSummaryText(text: string, budget: number): string {
   const points = Array.from(text.trim())
   if (points.length <= budget) return points.join('')
@@ -29,61 +67,49 @@ export function condenseSummaryText(text: string, budget: number): string {
 }
 
 /**
- * Render the Tier-1 library directory: volume ranges plus the highest-weight
- * key points. Deterministic for one weight snapshot.
- * @param volumes - grouped archived turns.
- * @param totalArchived - number of archived turns.
- * @param totalHot - number of turns still retained in the hot window.
+ * Render the Tier-2 library block.
+ *
+ * Each line is `<library_id> · turns <from>-<to> · <name>`. It carries no
+ * running total and no weight, so only a repack can change it.
+ * @param libraries - libraries in ascending order.
+ * @returns the library block body, or an empty string when there is no library.
  */
-export function renderLibraryDirectory(
-  volumes: readonly LibraryVolume[],
-  totalArchived: number,
-  totalHot: number,
-): string {
-  const lines: string[] = []
-  lines.push(`Library directory (archived turns: ${totalArchived}, active hot turns: ${totalHot})`)
-  if (volumes.length === 0) {
-    lines.push('(empty — no turn has been archived yet; recent turns remain verbatim in the active hot window)')
-    return lines.join('\n')
-  }
-  for (const volume of volumes) {
-    lines.push(`v${volume.volume} · turns ${volume.from}-${volume.to} · topic: ${volume.topic}`)
-    for (const highlight of volume.highlights) {
-      lines.push(`  [weight ${highlight.weight}] turn ${highlight.turnId}: ${highlight.text}`)
-    }
-  }
-  return lines.join('\n')
+export function renderLibraryBlock(libraries: readonly LibraryRecord[]): string {
+  if (libraries.length === 0) return ''
+  return libraries
+    .map(library => `${library.libraryId} · turns ${library.from}-${library.to} · ${library.name}`)
+    .join('\n')
 }
 
 /**
- * Render the full durable checkpoint text carried by the compaction
- * replacement message. Tier-2 tags are byte-identical to their frozen form.
- * @param checkpoint - structured pieces of the checkpoint.
+ * Render the complete resident checkpoint text.
+ *
+ * @param checkpoint - libraries and Tier-1 summaries to render.
+ * @returns the byte-stable checkpoint body.
  */
 export function renderCheckpointText(checkpoint: {
-  readonly volumes: readonly LibraryVolume[]
-  readonly totalArchived: number
-  readonly totalHot: number
+  readonly libraries: readonly LibraryRecord[]
   readonly summaries: readonly ImmutableSummaryView[]
 }): string {
-  const directory = renderLibraryDirectory(checkpoint.volumes, checkpoint.totalArchived, checkpoint.totalHot)
+  const libraryBlock = renderLibraryBlock(checkpoint.libraries)
   const summaryLines = checkpoint.summaries.map(summary => summary.frozenTag).join('\n')
-  return [
-    '<index_context_checkpoint>',
-    '<library_index>',
-    directory,
-    '</library_index>',
-    '<immutable_turn_summaries>',
-    summaryLines,
-    '</immutable_turn_summaries>',
-    'Turns covered by the immutable summaries above were archived from the hot window. Full lossless raw records stay in the cold ledger; call `get_turn_raw` (by turn_id) or `open_library` to verify details. Turns after them remain verbatim below.',
-    '</index_context_checkpoint>',
-  ].join('\n')
+  const lines: string[] = [CHECKPOINT_OPEN]
+  if (libraryBlock.length > 0) {
+    lines.push(LIBRARY_OPEN, libraryBlock, LIBRARY_CLOSE)
+  }
+  if (summaryLines.length > 0) {
+    lines.push(SUMMARIES_OPEN, summaryLines, SUMMARIES_CLOSE)
+  }
+  lines.push(NOTE_OPEN, CHECKPOINT_NOTE, NOTE_CLOSE, CHECKPOINT_CLOSE)
+  return lines.join('\n')
 }
 
 /** Escape a marker that could break out of the checkpoint wrapper. */
 export function escapeCheckpointMarker(text: string): string {
-  return text.replace(/<\/index_context_checkpoint>/gi, '<\\/index_context_checkpoint>')
+  return text
+    .replace(/<\/index_context_checkpoint>/gi, '<\\/index_context_checkpoint>')
+    .replace(/<\/library_index>/gi, '<\\/library_index>')
+    .replace(/<\/immutable_turn_summaries>/gi, '<\\/immutable_turn_summaries>')
 }
 
 /**
@@ -156,7 +182,7 @@ export function renderFoldedReadPlaceholder(input: {
 }): string {
   const turnPart = input.turnId === undefined ? '' : ` (turn ${input.turnId})`
   const detailPart = input.detail === undefined || input.detail.length === 0 ? '' : ` ${input.detail}`
-  return `[ephemeral read folded${turnPart}: ${input.toolName} result collapsed after the turn ended to keep the hot window small; read-back weight was retained.${detailPart} Call the tool again if you need that data.]`
+  return `[ephemeral read folded${turnPart}: ${input.toolName} result collapsed after the turn ended to keep the hot window small; recall_count was retained on disk.${detailPart} Call the tool again if you need that data.]`
 }
 
 /** Render one raw archive page as model-facing text. */
@@ -169,12 +195,14 @@ export function renderArchivePageText(page: ArchivePage, meta: { toolName: strin
   return [header, range, page.text.length > 0 ? page.text : '(no lines on this page)', next].join('\n')
 }
 
-/** Render the reason tag for logs. */
-export function reasonLabel(reason: ArchiveReason): string {
-  return reason
-}
-
-/** Sort summaries by mechanical weight (desc), then newest turn first. */
-export function sortByPriority(summaries: readonly TurnSummary[]): TurnSummary[] {
-  return [...summaries].sort((a, b) => b.weight - a.weight || b.turnId - a.turnId)
+/**
+ * Rank summaries for a read-side view: most recalled first, then newest.
+ *
+ * This ordering is applied only to tool output. It must never reach the
+ * resident prefix, where the order is fixed by `turn_id`.
+ * @param summaries - summaries to rank.
+ * @returns a new, sorted array.
+ */
+export function sortByRecall(summaries: readonly TurnSummary[]): TurnSummary[] {
+  return [...summaries].sort((a, b) => b.recallCount - a.recallCount || b.turnId - a.turnId)
 }

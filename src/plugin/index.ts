@@ -6,14 +6,12 @@
  * - `ctx.compaction` (an `IndexContextCompactionEngine`, replaces `compaction-basic`)
  * - `ctx.systemPrompt` (strict grounding + `<turn_index>` contract)
  * - `ctx.tools` (`open_library`, `get_turn_raw`, `read_archived_output`)
- * - `tools/post-execute` waterfall (oversized tool output truncation to disk)
+ * - `tools/post-execute` waterfall (DSH compatibility: oversized tool output -> disk)
  * - `session/event` listeners (lossless turn ingestion; a compaction checkpoint is
- *   never ingested as user input)
- * - `agent/pre-step` (transient read folding, pending checkpoint projection,
- *   automatic pressure compaction)
- * - `agent/request-error` (context-overflow recovery: every turn still injected
- *   is adopted into the cold ledger before the surface span is replaced, so an
- *   interrupted turn that never emitted `turn/end` is indexed rather than lost)
+ *   never ingested as user input; retrieval calls are recorded as read-backs)
+ * - `agent/pre-step` (transient read folding, pending freeze-batch projection)
+ * - `agent/request-error` (context-overflow recovery: adopt every turn still
+ *   injected, then weighted-pack the library)
  * - `sessions.registerMessageProjection` (`<turn_index>` tag stripping in projection)
  *
  * Every registration goes through Cordis effects or disposers so unloading the
@@ -42,14 +40,7 @@ import { createRawTurnBuilder, finalizeRawTurn } from '../core/turn.js'
 import type { RawTurnBuilder } from '../core/turn.js'
 import type { RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
 import { IndexContextCompactionEngine } from './compaction.js'
-import {
-  DECAY_GRACE_TURNS,
-  INITIAL_WEIGHT,
-  MAX_WEIGHT,
-  OVERFLOW_KEEP_TURNS,
-  TOOL_OUTPUT_MAX_BYTES,
-  VOLUME_SIZE,
-} from './config.js'
+import { TOOL_OUTPUT_MAX_BYTES } from './config.js'
 import type { Config as IndexContextConfig } from './config.js'
 import { foldTransientReads } from './folding.js'
 import { createStripTurnIndexProjection, STRIP_RECORD_TYPE } from './projection.js'
@@ -71,16 +62,9 @@ const SNAPSHOT_NAME = 'index-session.json'
 function toOptions(config: IndexContextConfig): ResolvedIndexContextOptions {
   return {
     mode: config.mode ?? 'freeze',
-    // `hotWindowTurns` is the user-facing name of the engine's hot-window /
-    // freeze-batch threshold.
-    freezeTurns: config.hotWindowTurns ?? 4,
-    overflowKeepTurns: config.overflowKeepTurns ?? OVERFLOW_KEEP_TURNS,
+    hotWindowTurns: config.hotWindowTurns ?? 4,
     indexMaxChars: config.indexMaxChars ?? 200,
     toolOutputMaxBytes: TOOL_OUTPUT_MAX_BYTES,
-    decayGraceTurns: DECAY_GRACE_TURNS,
-    maxWeight: MAX_WEIGHT,
-    initialWeight: INITIAL_WEIGHT,
-    volumeSize: VOLUME_SIZE,
   }
 }
 
@@ -88,6 +72,10 @@ function toOptions(config: IndexContextConfig): ResolvedIndexContextOptions {
 interface SessionTracker {
   builder?: RawTurnBuilder
   lastTurn?: RawTurnRecord
+  /** Turns this open turn has read back, captured from retrieval tool calls. */
+  recalledTurnIds: number[]
+  /** callId -> turn_id requested via get_turn_raw during the open turn. */
+  rawCalls: Map<string, number>
 }
 
 /** Minimal shape of a dsh Agent used by the adapter (structural, no runtime import). */
@@ -149,7 +137,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const trackerOf = (sessionId: string): SessionTracker => {
     let tracker = trackers.get(sessionId)
     if (tracker === undefined) {
-      tracker = {}
+      tracker = { recalledTurnIds: [], rawCalls: new Map() }
       trackers.set(sessionId, tracker)
     }
     return tracker
@@ -191,6 +179,8 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   }
 
   // ─────────────────────── Tool output truncation interceptor ───────────────────────
+  // DSH compatibility layer: native harnesses truncate oversized tool output
+  // themselves. Under dsh the plugin does it, archiving the payload to disk.
 
   ctx.effect(() => ctx.on('tools/post-execute', async (exec, result, next) => {
     const agent = (exec as { agent?: AgentLike }).agent
@@ -248,6 +238,8 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       case 'turn/start': {
         tracker.builder = createRawTurnBuilder(sessionId, event.data.turn)
         tracker.builder.startedAt = event.time
+        tracker.recalledTurnIds = []
+        tracker.rawCalls.clear()
         break
       }
       case 'user/message': {
@@ -271,6 +263,18 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
         const callId = String(event.data.callId)
         builder.toolCalls.push({ callId, name: event.data.name, arguments: event.data.arguments })
         builder.transcript.push({ role: 'tool-call', text: event.data.arguments, toolName: event.data.name, callId })
+        // Mechanically capture which historical turn this turn read back: the
+        // summary it freezes starts with `[Recalled: Turn N]`, written by code.
+        if (event.data.name === 'get_turn_raw') {
+          try {
+            const parsed = JSON.parse(event.data.arguments) as { turn_id?: unknown }
+            if (typeof parsed.turn_id === 'number' && Number.isSafeInteger(parsed.turn_id) && parsed.turn_id > 0) {
+              tracker.rawCalls.set(callId, parsed.turn_id)
+            }
+          } catch {
+            // Malformed arguments never break ingestion.
+          }
+        }
         break
       }
       case 'tool/result': {
@@ -293,6 +297,8 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
           callId,
           isError,
         })
+        const recalled = tracker.rawCalls.get(callId)
+        if (recalled !== undefined && !isError) tracker.recalledTurnIds.push(recalled)
         break
       }
       case 'assistant/message': {
@@ -310,10 +316,13 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
         tracker.builder = undefined
         if (builder === undefined) break
         builder.endedAt = event.time
+        builder.recalledTurnIds = [...new Set(tracker.recalledTurnIds)].sort((a, b) => a - b)
         if (builder.assistantTexts.length > 0) {
           builder.finalAssistantText = builder.assistantTexts[builder.assistantTexts.length - 1]
         }
         const record = finalizeRawTurn(builder)
+        tracker.recalledTurnIds = []
+        tracker.rawCalls.clear()
         // Capture the strip targets synchronously for THIS turn before another
         // turn/end can overwrite any tracker state.
         const stripSeqs = taggedAssistantSeqs(session, record.turnId)
@@ -340,7 +349,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     }
   }), 'index-context turn ingestion')
 
-  // ─────────────────────── Pre-step: fold, project, pressure ───────────────────────
+  // ─────────────────────── Pre-step: fold, project ───────────────────────
+  // There is no proactive percentage trigger: a normal step only folds earlier
+  // transient reads and projects a freeze batch that the window rotation
+  // already decided. Compaction runs on a provider overflow or `/compact`.
 
   ctx.effect(() => ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
     if (signal.aborted) return next()
@@ -351,16 +363,8 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       const price = (message: Parameters<IndexContextCompactionEngine['priceMessage']>[0]): number => compactEngine.priceMessage(message)
       // 1) Fold transient read-backs from earlier turns into compact placeholders.
       if (turn > 1) foldTransientReads(session, engine, turn, price)
-      // 2) Project any pending archive batch into a durable surface checkpoint.
+      // 2) Project any pending freeze batch into a durable surface checkpoint.
       compactEngine.flushPending(session, signal)
-      // 3) Automatic pressure compaction.
-      await compactEngine.compactIfNeeded({
-        session,
-        options: {
-          ...agent.options?.provider === undefined ? {} : { provider: agent.options.provider },
-          ...agent.options?.model === undefined ? {} : { model: agent.options.model },
-        },
-      }, 'pressure', signal)
     } catch {
       // Pre-step housekeeping is best-effort; continue the step even if it fails.
     }

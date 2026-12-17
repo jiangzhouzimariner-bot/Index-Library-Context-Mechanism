@@ -10,9 +10,10 @@
  *   user/message with `surfaceOp: { op: 'replace', startSeq, endSeq }`
  *   compaction/end (log-only)
  *
- * A new archive batch only replaces the newly archived hot turns; earlier
- * checkpoint nodes stay untouched on the surface, so every frozen summary tag
- * remains byte-identical in the prompt prefix (KV Cache friendly).
+ * There is no percentage-based pressure trigger: compaction runs only when the
+ * provider reports a context-window overflow or when the user runs `/compact`.
+ * A regular freeze batch is projected incrementally as append-only Turn-1
+ * summaries; a collision packs everything into one Tier-2 library.
  *
  * @module dsh-plugin-index-context/plugin/compaction
  */
@@ -42,13 +43,7 @@ import type {} from '@deepseek-ai/dsh-token-meter'
 import type { IndexContextEngine } from '../core/engine.js'
 import { collectTurns } from '../core/turn.js'
 import type { TurnEventInput } from '../core/turn.js'
-import type { ArchiveReason, RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
-
-/** Pressure threshold fraction of the routed context window. */
-const PRESSURE_THRESHOLD_RATIO = 0.8
-
-/** Fallback char threshold when no token meter / context window is available (~45k tokens). */
-const FALLBACK_CHAR_THRESHOLD = 180_000
+import type { RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
 
 /**
  * Project dsh `SessionEvent`s onto the pure reducer's normalized facts.
@@ -184,7 +179,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     return this.options
   }
 
-  /** Mark newly archived turns as waiting for a surface checkpoint. */
+  /** Mark newly frozen turns as waiting for a surface checkpoint. */
   markPending(sessionId: string, turnIds: readonly number[]): void {
     if (turnIds.length === 0) return
     let set = this.pendingArchived.get(sessionId)
@@ -195,7 +190,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     for (const turnId of turnIds) set.add(turnId)
   }
 
-  /** Whether one session has an unprojected archive batch. */
+  /** Whether one session has an unprojected freeze batch. */
   hasPending(sessionId: string): boolean {
     return (this.pendingArchived.get(sessionId)?.size ?? 0) > 0
   }
@@ -212,9 +207,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
    *   state was restored) — always safe to adopt;
    * - a turn that never ended: interrupted by a provider overflow, a
    *   cancellation, or a crash. `includeOpenTurn` decides whether it joins the
-   *   archive. A recovery pass wants it (the model already saw it and the turn
-   *   is being abandoned); a mid-flight pressure pass must not, because that
-   *   turn is still running and will keep appending.
+   *   archive.
    *
    * A turn that opened but recorded nothing is skipped: it occupies no context,
    * so archiving it would only pollute the index with an empty summary.
@@ -239,7 +232,6 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   private meter(): {
     estimateMessage(message: Message): number
     measure(session: Session): { nodes: readonly { seq: SessionSeq; heuristicTokens: number }[]; totalTokens?: number }
-    contextPressure(session: Session): { pressureTokens?: number; contextWindow?: number }
   } | undefined {
     const meter = this.ctx.get('tokenMeter')
     return meter === undefined ? undefined : meter
@@ -284,33 +276,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   }
 
   /**
-   * Whether automatic pressure compaction should run for one session.
-   * Uses `ctx.tokenMeter.contextPressure` when available; otherwise a deterministic
-   * character heuristic over the derived message surface.
-   */
-  private pressureExceeded(session: Session): boolean {
-    const meter = this.meter()
-    if (meter !== undefined) {
-      try {
-        const pressure = meter.contextPressure(session)
-        if (pressure.contextWindow !== undefined && pressure.contextWindow > 0 && pressure.pressureTokens !== undefined) {
-          return pressure.pressureTokens >= pressure.contextWindow * PRESSURE_THRESHOLD_RATIO
-        }
-      } catch {
-        // fall through to the char heuristic
-      }
-    }
-    let chars = 0
-    for (const message of session.deriveMessages()) chars += extractTextContent(message.content).length
-    return chars >= FALLBACK_CHAR_THRESHOLD
-  }
-
-  /**
-   * Automatic compaction entry (pressure at step boundaries / provider overflow recovery).
-   * Every turn still present in the log — including one interrupted before its
-   * `turn/end` — is adopted into the cold ledger first, then the whole hot window
-   * except the newest `overflowKeepTurns` is archived and the archived surface
-   * prefix is replaced by a durable checkpoint message.
+   * Collision fallback, step 1 + step 2: weighted library pack plus raw-to-summary.
+   *
+   * Only a provider overflow (or `/compact`) reaches here. Every Tier-1
+   * summary — including the ones already folded into an older library — is
+   * merged sideways into one Tier-2 library, guided by the disk `recall_count`,
+   * and every turn still loaded in the context is turned into a Tier-1 summary.
+   *
+   * There is deliberately no percentage-based background trigger: the prefix
+   * changes only when the window genuinely overflows.
    */
   override async compactIfNeeded(
     agent: CompactionAgentContext,
@@ -318,23 +292,21 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
     signal.throwIfAborted()
+    // No proactive pressure compaction: only a real provider overflow compacts.
+    if (trigger !== 'context-overflow') return null
     const session = agent.session
-    if (trigger === 'pressure' && !this.pressureExceeded(session)) return null
-    const reason: ArchiveReason = trigger === 'context-overflow' ? 'overflow' : 'pressure'
     const sessionId = String(session.id)
-    // Capture anything the live listeners missed before the surface span is
-    // replaced. A provider overflow means the open turn is being abandoned, so
-    // it must be archived too; a pressure pass runs while that turn is still
-    // appending, so it stays in the hot window.
-    const adopted = this.adoptMissingTurns(session, { includeOpenTurn: trigger === 'context-overflow' })
+    // The open turn is being abandoned, so it must be adopted and summarised too.
+    const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
     if (adopted.length > 0) this.markPending(sessionId, adopted)
-    const outcome = this.engine.overflow(sessionId, reason, this.options.overflowKeepTurns)
-    if (outcome.archivedTurnIds.length > 0) this.markPending(sessionId, outcome.archivedTurnIds)
+    const packed = this.engine.packLibrary(sessionId)
+    for (const turnId of packed.archivedTurnIds) this.pendingArchived.get(sessionId)?.add(turnId)
+    this.markPending(sessionId, packed.archivedTurnIds)
     return this.flushPending(session, signal)
   }
 
   /**
-   * Explicit `/compact` entry: idle-session one-shot archive plus a durability flush.
+   * Explicit `/compact` entry: idle-session weighted pack plus a durability flush.
    * @throws {@link ManualCompactionError} when the agent is busy or the transaction fails.
    */
   override async compactNow(
@@ -354,8 +326,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           // interrupted turn that never reached the live ingestion path.
           const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
           if (adopted.length > 0) this.markPending(sessionId, adopted)
-          const outcome = this.engine.overflow(sessionId, 'manual', this.options.overflowKeepTurns)
-          if (outcome.archivedTurnIds.length > 0) this.markPending(sessionId, outcome.archivedTurnIds)
+          const packed = this.engine.packLibrary(sessionId)
+          this.markPending(sessionId, packed.archivedTurnIds)
           const result = this.flushPending(session, operationSignal, sourceCommandId)
           if (result !== null) await this.ctx.sessions.flush(session)
           return result
@@ -428,8 +400,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   }
 
   /**
-   * Replace the pending archived surface prefix of a session with a fresh durable
-   * checkpoint. Earlier checkpoint nodes are never rewritten.
+   * Replace the pending surface range of a session with a new durable checkpoint.
+   * Earlier checkpoint nodes are never rewritten.
    * @returns the compaction result, or null when nothing is pending or no balanced range exists.
    */
   flushPending(session: Session, signal?: AbortSignal, sourceCommandId?: CommandId): CompactionResult | null {
@@ -444,7 +416,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     let startIdx = 0
     const headEvent = session.eventAt(nodes[0] as SessionSeq)
     if (headEvent?.type === 'system/message') startIdx = 1
-    // The newly archived turns occupy the front of the hot window on the surface.
+    // The newly frozen turns occupy the front of the hot window on the surface.
     // Find the first and last surface node whose turn is still pending. Existing
     // checkpoint nodes are never rewritten (byte-stable prefix) and are skipped.
     let first = -1
@@ -488,7 +460,13 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       this.pendingArchived.delete(sessionId)
       return null
     }
-    const checkpointText = this.engine.renderBatchCheckpoint(sessionId, [...pendingTurns])
+    // A library pack means the whole archive is being replaced as the merged
+    // Tier-2 block, so render the full checkpoint; a regular freeze batch only
+    // appends its own Tier-1 tags to a fresh node.
+    const checkpointText = this.engine.libraries(sessionId).length > 0
+      && pendingTurns.size === this.engine.archivedTurns(sessionId).length
+      ? this.engine.renderCheckpoint(sessionId)
+      : this.engine.renderBatchCheckpoint(sessionId, [...pendingTurns])
     const owner = findOpenTurn(events)
     const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, {
       owner,

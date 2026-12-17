@@ -73,8 +73,12 @@ describe('transient folding: open_library and get_turn_raw results fold next tur
     // Turn 1 archived manually so get_turn_raw has something to read in turn 2.
     await simulateTurn(ctx, agent, 1, { userText: 'seed turn one about cache design', reply: 'seed <turn_index>cache design baseline established</turn_index>' })
     await simulateTurn(ctx, agent, 2, { userText: 'second turn', reply: 'two <turn_index>second turn summary</turn_index>' })
-    // Archive turn 1 & 2 explicitly so they are cold-ledger retrievable.
+    // Archive turn 1 & 2 explicitly and pack them into a library so
+    // open_library has a real library_id to expand.
     compaction.currentEngine.overflow('fold-session', 'manual', 0)
+    compaction.markPending('fold-session', [1, 2])
+    compaction.flushPending(session)
+    compaction.currentEngine.packLibrary('fold-session')
     compaction.markPending('fold-session', [1, 2])
     compaction.flushPending(session)
 
@@ -82,10 +86,10 @@ describe('transient folding: open_library and get_turn_raw results fold next tur
     beginTurn(session, 3)
     await runPreStep(ctx, agent, 3)
     appendUserMessage(session, 'review earlier work')
-    const opened = await executeToolStep(ctx, agent, 3, 1, 'call-open', 'open_library', { keyword: 'cache' })
+    const opened = await executeToolStep(ctx, agent, 3, 1, 'call-open', 'open_library', { library_id: 'lib_1-2' })
     expect(opened.isError).toBe(false)
     expect(opened.text.length).toBeGreaterThan(100)
-    const raw = await executeToolStep(ctx, agent, 3, 2, 'call-raw', 'get_turn_raw', { turn_id: 1, offset: 1, limit: 200 })
+    const raw = await executeToolStep(ctx, agent, 3, 2, 'call-raw', 'get_turn_raw', { turn_id: 1 })
     expect(raw.isError).toBe(false)
     expect(raw.text).toContain('cache design')
     finishTurn(session, 3, 3, 'reviewed <turn_index>reviewed cache design turn</turn_index>')
@@ -114,13 +118,13 @@ describe('transient folding: open_library and get_turn_raw results fold next tur
       .filter(event => event.type === 'tool/result')
       .map(event => JSON.stringify(event))
     expect(rawToolResults.some(text => text.includes('cache design baseline'))).toBe(true)
-    expect(rawToolResults.some(text => text.includes('Matched archived turns'))).toBe(true)
+    expect(rawToolResults.some(text => text.includes('Library lib_1-2'))).toBe(true)
 
-    // The read-back boost was retained: turn 1 weight was raised by get_turn_raw.
-    // (turn 1 got +1 from the filtered open_library and +1 from get_turn_raw)
+    // The read-back counter was retained on disk: turn 1 recall count grew,
+    // and no summary byte changed.
     const boosted = compaction.currentEngine.summaryOf('fold-session', 1)
-    expect(boosted?.readCount).toBeGreaterThanOrEqual(2)
-    expect(boosted?.weight).toBeGreaterThan(1)
+    expect(compaction.currentEngine.recallCount('fold-session', 1)).toBeGreaterThanOrEqual(1)
+    expect(boosted?.recallCount).toBe(compaction.currentEngine.recallCount('fold-session', 1))
 
     // Re-running pre-step in the same turn is idempotent: already folded placeholders are skipped.
     const before = [...session.surface.nodes]
@@ -142,8 +146,8 @@ describe('transient folding: open_library and get_turn_raw results fold next tur
     beginTurn(session, 1)
     await runPreStep(ctx, agent, 1)
     appendUserMessage(session, 'look at the library')
-    const opened = await executeToolStep(ctx, agent, 1, 1, 'call-open-1', 'open_library', {})
-    expect(opened.text).toContain('Library')
+    const opened = await executeToolStep(ctx, agent, 1, 1, 'call-open-1', 'open_library', { library_id: 'lib_1-1' })
+    expect(opened.text.length).toBeGreaterThan(0)
     // Pre-step again inside the same turn: nothing folds (the tool's turn == current turn).
     await runPreStep(ctx, agent, 1)
     const toolText = session.deriveMessages().filter(message => message.role === 'tool')
@@ -296,19 +300,19 @@ describe('transient folding: stored get_turn_raw beyond 2 KiB is still exempt fr
 
     beginTurn(session, 3)
     await runPreStep(ctx, agent, 3)
-    // Page through the raw turn over multiple calls; each page stays bounded.
-    let offset = 1
-    let total = 0
-    for (let page = 0; page < 10; page += 1) {
-      const result = await executeToolStep(ctx, agent, 3, page + 1, `call-raw-${page}`, 'get_turn_raw', { turn_id: 1, offset, limit: 60 })
-      expect(result.isError).toBe(false)
-      expect(result.text).not.toContain('[tool output archived:')
-      total += 1
-      const next = /offset=(\d+)/.exec(result.text)?.[1]
-      if (next === undefined) break
-      offset = Number(next)
-    }
-    expect(total).toBeGreaterThanOrEqual(2)
+    // The minimal v1.0.0 schema takes only `turn_id`; paging is internal, and
+    // the first page stays bounded while the raw content is reachable.
+    const first = await executeToolStep(ctx, agent, 3, 1, 'call-raw-1', 'get_turn_raw', { turn_id: 1 })
+    expect(first.isError).toBe(false)
+    expect(first.text).not.toContain('[tool output archived:')
+    expect(first.text).toContain('entry 1:')
+    expect(first.text).toContain('[turn 1 raw | lines 1-')
+    // The raw record is larger than one page: the footer points to the continuation.
+    expect(first.text).toContain('get_turn_raw again with turn_id=1')
+    // A second call is still bounded and not recursively archived.
+    const second = await executeToolStep(ctx, agent, 3, 2, 'call-raw-2', 'get_turn_raw', { turn_id: 1 })
+    expect(second.isError).toBe(false)
+    expect(second.text.length).toBeLessThan(10_000)
     finishTurn(session, 3, 12, 'done <turn_index>read raw turn one</turn_index>')
   })
 })

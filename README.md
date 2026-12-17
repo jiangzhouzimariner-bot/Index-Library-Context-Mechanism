@@ -1,64 +1,65 @@
 # dsh-plugin-index-context
 
-Two-tier indexed context for **DeepSeek Harness (dsh)** — a KV-cache-friendly replacement for
-destructive LLM compaction. Turns leave the hot window as **immutable, byte-stable summaries**;
-every raw record stays in a lossless cold ledger that the model can page back on demand.
+A two-tier lossless index library for **DeepSeek Harness (dsh)** — a byte-locked,
+KV-cache-friendly replacement for destructive LLM compaction.
 
-`dsh plugin add` · MIT · Cordis plugin · `dsh-plugin` topic
+Turns leave the hot window as **immutable single-turn summaries (Tier-1)**, appended
+strictly after the previous batch so a prefix KV cache keeps hitting. When context
+overflows, every summary is folded into one **library (Tier-2)**, guided by a silent
+disk-side `recall_count`. Every raw turn stays in a lossless cold ledger, reachable
+through three ephemeral retrieval tools.
+
+`dsh plugin add` · Apache-2.0 · Cordis plugin · `dsh-plugin` topic
 
 ---
 
 ## ⚠️ Architecture applicability — read this first
 
-**This mechanism was not designed for dsh.** It was designed for a harness that provides two
-primitives:
+**This mechanism was not designed for dsh.** Its full form relies on two primitives a
+harness normally provides:
 
-1. **automatic truncation of oversized tool output to disk** (the model never sees the full blob), and
-2. **`ephemeral` paginated read-back** — a read result is visible for exactly one turn and is then
-   folded to a tiny placeholder, so a retrieval never permanently inflates the context.
+1. **automatic truncation of oversized tool output to disk** (the model never sees the
+   full blob), and
+2. **`ephemeral` paginated read-back** — a read result is visible for exactly one turn
+   and is then folded to a tiny placeholder, so a retrieval never permanently inflates
+   the context.
 
-**dsh's stock tool layer has neither.** This plugin emulates both as faithfully as the public API
-allows:
+**dsh's stock tool layer has neither.** This plugin carries a DSH compatibility layer
+for both, and says so wherever it matters:
 
 | primitive | how this plugin emulates it | residual gap |
 | --- | --- | --- |
-| oversized tool output → disk | `tools/post-execute` waterfall archives any output over **2 KiB** and returns a compact placeholder with head/tail previews | the placeholder still carries a few KiB of preview; very large outputs still cost a little context |
-| `ephemeral` read-back | `open_library` / `get_turn_raw` / `read_archived_output` results are folded to a placeholder **on the next turn** (with the weight record kept) | the full page is visible for one turn, and the model can re-read it |
+| oversized tool output → disk | `tools/post-execute` waterfall archives any output over **2 KiB** and returns a compact placeholder with head/tail previews; `read_archived_output` pages it back | the placeholder still carries a few KiB of preview; very large outputs still cost a little context |
+| `ephemeral` read-back | `open_library` / `get_turn_raw` / `read_archived_output` results are folded to a placeholder **on the next turn** | the full page is visible for one turn, and the model can re-read it |
 
-**Consequence:** the design holds up well for long conversations made of ordinary messages and
-normal-sized tool calls. It **can still blow the window within a few turns** if the agent
-repeatedly reads very large files, dumps giant logs, or pastes huge terminal output — because a
-single such turn may exceed the whole hot window before anything can be folded.
+**Consequence:** the design holds up well for long conversations of ordinary messages
+and normal-sized tool calls. It **can still blow the window within a few turns** if the
+agent repeatedly reads very large files, dumps giant logs, or pastes huge terminal output —
+a single such turn may exceed the hot window before anything can be folded.
 
 **Mitigations if you hit that:**
 
 - lower `hotWindowTurns` (e.g. `2`) so batches freeze sooner;
-- lower `indexMaxChars` so checkpoints stay cheap;
-- raise the interception coverage by keeping individual tool outputs small (use `offset`/`limit`,
-  `grep`-style tools, or `read_archived_output` paging) rather than dumping whole files;
-- when the window does overflow, the plugin's `agent/request-error` recovery archives everything in
-  one shot and retries, so you get a **recoverable** event, not a dead session.
+- lower `indexMaxChars` so summaries stay cheap;
+- keep individual tool outputs small (paging / grep-style tools / `read_archived_output`)
+  rather than dumping whole files;
+- when the window does overflow, the provider-error handler packs everything into one
+  library in a single shot and returns `retry`, so the event is **recoverable**.
 
-If you need the exact original behaviour, run it on a harness that ships both primitives — the
-engine in `src/core` has **zero Cordis/dsh imports** and can be ported.
+The engine in `src/core` has **zero Cordis/dsh imports** and can be ported to a harness
+that ships both primitives.
 
 ---
 
 ## Why not just compact?
 
-Three strategies, compared honestly:
-
 | strategy | prefix stability across turns | detail retention | tokens per turn | failure mode |
 | --- | --- | --- | --- | --- |
 | **Sliding window** (drop oldest) | ❌ prefix shifts every turn → KV cache miss on the whole prompt | ❌ forgotten forever | flat | silent amnesia: the model confidently invents what it dropped |
-| **Full LLM compaction** (summarize everything) | ❌ the summary is rewritten every compaction → prefix changes | ⚠️ lossy paraphrase, can hallucinate | flat | expensive, non-deterministic, and it destroys the cache it was meant to save |
-| **Two-tier index library** (this plugin) | ✅ a frozen checkpoint batch is **never rewritten**; only appended after | ✅ raw turns stay in the cold ledger and are pageable | low (directory + compact tags) | retrieval discipline is required — hence the strict grounding rule |
+| **Full LLM compaction** (summarize everything) | ❌ the summary is rewritten on every compaction → prefix changes | ⚠️ lossy paraphrase, can hallucinate | flat | expensive, non-deterministic, and it destroys the cache it was meant to save |
+| **Two-tier index library** (this plugin) | ✅ Tier-1 summaries are append-only; Tier-2 libraries change only on a collision pack | ✅ raw turns stay in the cold ledger and are pageable | low (library names + compact tags) | retrieval discipline is required — hence the strict grounding rule |
 
 ![KV cache prefix comparison](docs/kv-cache-comparison.svg)
-
-The key property: once a batch is archived, its checkpoint message is **byte-identical forever**.
-The prompt prefix therefore stays stable, and only the tail grows — which is exactly what a prefix
-KV cache wants.
 
 ---
 
@@ -66,90 +67,87 @@ KV cache wants.
 
 ![architecture](docs/architecture.svg)
 
+### The two tiers (never inverted)
+
+- **Tier-1 — immutable single-turn summary.** Written once per turn from the model's
+  `<turn_index>` block (fallback: a deterministic extractor; an interrupted turn gets a
+  summary marked `interrupted`). The **first token** of a summary is written by code, not
+  the model: when this turn read back older turns through `get_turn_raw`, the summary
+  starts with `[回读: Turn 3, Turn 12]`. Once frozen into the prefix a Tier-1 summary is
+  never edited, reworded, reordered, or annotated with a changing score.
+- **Tier-2 — library (no parent).** A high-density, name-carrying digest of a contiguous
+  Tier-1 range. Libraries only merge **sideways** — there is no directory above them.
+  A library line is what stays resident in the prefix:
+  `lib_1-8 · turns 1-8 · <dense library name>`.
+
+### Byte-locked prefix layout (no dynamic field before a summary)
+
+The resident checkpoint has one fixed order. Nothing before the summaries may vary:
+
 ```
-                          ┌───────────────────────────────────────────────┐
-   every finished turn ──▶│  Cold ledger (append-only, zero loss)         │
-   (turn/end)             │  raw user / assistant / tool-call / tool-result│
-   every interrupted  ───▶│  (adopted from the log before any replacement) │
-   turn still injected    └───────────────┬───────────────────────────────┘
-                                          │ deterministic summary from the
-                                          │ model-authored <turn_index> block
-                                          ▼
-   ┌──────────────────────────────────────────────────────────────────────────────┐
-   │ Tier-2  immutable summaries   <turn_summary turn="7">…</turn_summary>        │
-   │         weight (1..5) · readCount · idleTurns   — never rewritten once frozen │
-   └───────────────────────────────┬──────────────────────────────────────────────┘
-                                   │ grouped into volumes of 5
-                                   ▼
-   ┌──────────────────────────────────────────────────────────────────────────────┐
-   │ Tier-1  library directory (very low token cost)                              │
-   │   v1 · turns 1-5  · topic: …                                                 │
-   │     [weight 3] turn 4: …                                                     │
-   │   v2 · turns 6-10 · topic: …                                                 │
-   └───────────────────────────────┬──────────────────────────────────────────────┘
-                                   │ compaction/prune + surfaceOp replace
-                                   ▼
-   ┌──────────────────────────────────────────────────────────────────────────────┐
-   │ Model-visible context                                                        │
-   │  [system prompt] [checkpoint C1] [checkpoint C2] [ … hot turns verbatim … ]  │
-   └───────────────────────────────▲──────────────────────────────────────────────┘
-                                   │  open_library / get_turn_raw  (+1 weight)
-                                   └──────────────────────────────────────────────
+<index_context_checkpoint>
+<library_index>            ← Tier-2 libraries (changed only by a collision pack)
+…
+</library_index>
+<immutable_turn_summaries> ← Tier-1 summaries, ascending turn_id, append-only
+<turn_summary turn="1">…</turn_summary>
+…
+</immutable_turn_summaries>
+<library_note>             ← static guidance, never varies
+</library_note>
+</index_context_checkpoint>
 ```
 
-### The rules it refuses to break
+There is **no** `archived turns: N`, no `range`, no `updated_at`, and no `[weight N]`
+anywhere in the prefix. The consequence is a hard invariant the suite locks by test:
+within a freeze run, the immutable region of batch `k + 1` **starts byte-for-byte with
+batch `k`** (`nextPrefix.startsWith(prevPrefix) === true`).
 
-- **Zero loss.** Archiving never deletes anything. The raw turn record, every tool call, every tool
-  result, and every archived tool output stay readable forever. This holds for turns that never
-  finished: before any surface span is replaced, every turn still present in the log is adopted into
-  the cold ledger, so an interrupted turn is indexed rather than overwritten.
-- **Frozen summaries are frozen.** A turn's summary is generated once, at ingest, and is never
-  rewritten — not on re-archive, not on decay, not on read-back. This is what keeps the prefix
-  byte-stable.
-- **Only appended checkpoints.** Each archive batch appends a *new* checkpoint node containing only
-  its own `<turn_summary>` tags. Earlier checkpoints keep their sequence number and bytes.
-- **Mechanical weights only.** Nothing here asks an LLM to decide importance:
-  - **up** — a retrieval read-back (`get_turn_raw`, or a `turn_range`/`keyword` hit in
-    `open_library`) increments `readCount` and `weight` (capped at 5) and resets `idleTurns`;
-  - **down** — after `2` idle turns, every further turn decrements `weight` by 1 until it reaches 0;
-    decayed turns sink out of the Tier-1 highlights but stay fully searchable.
-- **Everything is enclosed in a turn.** The surface replacement is only ever emitted from inside an
-  open turn, and only over a tool-pairing-balanced range, so replaying the log never produces a
-  corrupt surface.
+### Mechanical emergence — recall counts never pollute the prefix
 
-### Archival rhythms
+The plugin deliberately has **no weight decay** and **no background re-sorting**:
 
-- `freeze` (default) — the hot window grows to `hotWindowTurns`, then the whole accumulated batch
-  freezes in one shot, keeping only the newest turn verbatim. One checkpoint per batch, so the
-  prefix changes rarely.
-- `rolling` — the oldest turn is archived every turn, keeping the hot window flat. Cheaper on
-  tokens, but the prefix changes every turn, so you give up most prefix-cache hits.
+1. **Write-time anchor.** A new Tier-1 summary begins with the code-authored
+   `[回读: Turn X, …]` naming the turns this turn read back.
+2. **Silent disk counter.** Any read of an archived turn (`get_turn_raw`, or expanding a
+   library) increments only that turn's `recall_count` on disk. No old summary is
+   rewritten; no score is ever printed in the resident prefix.
+3. **Collision-time only.** A library pack reads those counters and prefixes the material
+   it compacts with `[库内回读权重: Turn 12 (被回读 5次), Turn 3 (被回读 2次)]`, so a
+   summarizing model keeps high-recall content faithful and folds zero-recall content
+   hard. Recall also orders tool output (`open_library` lists the most recalled first).
 
-### Collision handling ("撞线一锅端")
+### Window rotation
 
-When the context pressure crosses 80 % of the window, or the provider reports
-`CONTEXT_WINDOW_EXCEEDED`, or the user runs `/compact`:
+- **`freeze` (default).** The hot window holds up to **`2n - 1`** verbatim turns
+  (`n = hotWindowTurns`). Below that only appends; when it reaches `2n - 1`, the oldest
+  `n` turns freeze in one batch into Tier-1 summaries and the rest stay hot. The prefix
+  therefore changes at most once per `n` turns — that is what keeps a prefix cache warm.
+- **`rolling`.** The oldest turn is archived every turn, keeping the window flat. Cheaper
+  on tokens, but the prefix changes every turn — this necessarily causes a big drop in
+  KV cache hit rate.
 
-0. **everything currently in the context is indexed first.** The archive pass
-   rebuilds every turn the log holds but the engine never ingested, so an
-   interrupted turn (provider overflow, cancellation, crash) — which never
-   emitted `turn/end` and therefore never reached live ingestion — is recovered
-   verbatim instead of being overwritten by the checkpoint. A turn that opened
-   but recorded nothing is skipped: it occupies no context;
-1. every hot turn except the newest `overflowKeepTurns` (default `0`) is archived **in one shot**;
-2. the archived surface prefix is replaced by a single new checkpoint;
-3. the Tier-1 directory and Tier-2 summaries are refreshed;
-4. on provider overflow the agent is told to **retry**.
+### Collision fallback ("撞线一锅端")
 
-Two refinements matter in practice:
+There is **no percentage-based proactive pressure compaction**. Only a provider
+`CONTEXT_WINDOW_EXCEEDED` or an explicit `/compact` triggers a collision:
 
-- a **mid-flight pressure pass** (step boundary, 80 %) does *not* archive the
-  turn that is still running — that turn keeps appending and stays verbatim;
-  only a **provider overflow** or an explicit `/compact` abandons it into the
-  index;
-- a recovered turn is flagged `partial`, and its fallback summary says
-  `(turn was interrupted before it finished)`, so the model never reads a
-  half-finished turn as a completed outcome.
+0. **Adopt everything still in the context first.** Every turn present in the log but
+   never ingested — an interrupted turn that never emitted `turn/end`, or a turn recorded
+   before the plugin mounted — is rebuilt and adopted, so the replacement checkpoint
+   cannot silently destroy it. A turn that opened but recorded nothing is skipped; a
+   recovered turn is flagged `partial` and its fallback summary says
+   `(turn was interrupted before it finished)`.
+1. **Weighted pack.** Every Tier-1 summary, together with any existing Tier-2 library, is
+   merged sideways into **one** library, guided by the disk `recall_count` weights.
+2. **Raw → index.** Every hot turn still injected is frozen into a Tier-1 summary and
+   folded into that library.
+3. **Replacement.** The archived surface prefix is replaced by one new checkpoint carrying
+   the merged library block; earlier checkpoint nodes are never rewritten.
+4. **Retry.** On provider overflow the agent is told to retry.
+5. **Ultimate fallback.** If a single unfinished turn alone still exceeds the window, its
+   progress is archived as an `interrupted` summary, the window is cleared, and the turn
+   continues.
 
 ---
 
@@ -157,14 +155,14 @@ Two refinements matter in practice:
 
 ```bash
 # from GitHub
-dsh plugin --profile web add github:<owner>/dsh-plugin-index-context
+dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism
 
 # from a local checkout (development)
 dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ```
 
-The package declares `dsh.bundle.patch`, so `dsh plugin add` registers it as a profile bundle
-automatically. Its patch layer (`cordis.patch.yml`) does two things:
+The package declares `dsh.bundle.patch`, so `dsh plugin add` registers it as a profile
+bundle automatically. Its patch layer (`cordis.patch.yml`) does two things:
 
 ```yaml
 - id: compaction-basic
@@ -175,18 +173,16 @@ automatically. Its patch layer (`cordis.patch.yml`) does two things:
       name: dsh-plugin-index-context
 ```
 
-The stock `/compact` command keeps working — it calls `ctx.compaction.compactNow()`, which this
-plugin provides.
+The stock `/compact` command keeps working — it calls `ctx.compaction.compactNow()`,
+which this plugin provides.
 
-> **Git installs need one extra step.** A `github:` install builds from source through the package's
-> `prepare` script, and pnpm blocks build scripts until you allow them. If `dsh plugin add` fails,
-> copy the exact package key pnpm printed into `allowBuilds` in
-> `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:` installs of a
-> checkout you already built (`pnpm install && pnpm build`) need nothing extra.
+> **Git installs need one extra step.** A `github:` install builds from source through the
+> package's `prepare` script, and pnpm blocks build scripts until you allow them. If
+> `dsh plugin add` fails, copy the exact package key pnpm printed into `allowBuilds` in
+> `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:`
+> installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra.
 
 ### Manual wiring (if you compose profiles by hand)
-
-Add the bundle to the profile manifest:
 
 ```json
 {
@@ -210,23 +206,23 @@ Add the bundle to the profile manifest:
       config:
         mode: freeze
         hotWindowTurns: 4
-        overflowKeepTurns: 0
         indexMaxChars: 200
         strictGrounding: true
 ```
 
-> Your profile's own `cordis.patch.yml` is applied **after** bundle layers. If it re-enables
-> `compaction-basic`, both backends will fight over `ctx.compaction` — remove that row.
+> Your profile's own `cordis.patch.yml` is applied **after** bundle layers. If it
+> re-enables `compaction-basic`, both backends will fight over `ctx.compaction` — remove
+> that row.
 
 ### Verify it is live
 
-1. Start the profile and ask the agent something that takes a few turns.
-2. `/compact` should fold the history into one `<index_context_checkpoint>` block instead of an
-   LLM-written summary.
-3. Ask the agent about a detail from an old turn: it should call `open_library` / `get_turn_raw`
-   rather than guess.
-4. The tools `open_library`, `get_turn_raw`, and `read_archived_output` should appear in the tool
-   list.
+1. Start the profile and run a few turns.
+2. `/compact` should fold the history into one `<index_context_checkpoint>` block carrying
+   a `<library_index>` line, instead of an LLM-written summary.
+3. Ask about a detail from an old turn: the agent should call `open_library` /
+   `get_turn_raw` rather than guess.
+4. The tools `open_library`, `get_turn_raw`, and `read_archived_output` should appear in
+   the tool list.
 
 ---
 
@@ -234,17 +230,14 @@ Add the bundle to the profile manifest:
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `mode` | `freeze` \| `rolling` | `freeze` | batch-freeze rhythm (cache friendly) or slide-one-turn rhythm (flat token cost) |
-| `hotWindowTurns` | integer ≥ 0 | `4` | turns kept verbatim; in `freeze` mode also the batch threshold. `0` disables automatic archiving |
-| `overflowKeepTurns` | integer ≥ 0 | `0` | newest turns kept verbatim when pressure/`/compact` forces a one-shot archive |
-| `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable turn summary |
-| `strictGrounding` | boolean | `true` | inject the non-negotiable anti-hallucination rule into the system prompt |
+| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` keeps the prefix byte-stable (`2n - 1` batch); `rolling` slides every turn (big drop in cache hits) |
+| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in `freeze` mode the window holds `2n - 1` turns and freezes the oldest `n` at once |
+| `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary |
+| `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
 
-Internal constants (not exposed, deliberately): tool-output archive threshold **2 KiB**, decay grace
-**2** turns, max weight **5**, turns per volume **5**, pressure threshold **80 %**.
-
-Changing the config at runtime re-creates the compaction backend in place (Cordis `fiber.update`)
-without duplicating tools or prompt sections.
+Internal constant (deliberately not exposed): DSH compatibility tool-output archive
+threshold **2 KiB**. Changing the config at runtime re-creates the compaction backend in
+place (Cordis `fiber.update`) without duplicating tools or prompt sections.
 
 ---
 
@@ -252,24 +245,30 @@ without duplicating tools or prompt sections.
 
 | tool | arguments | what it does |
 | --- | --- | --- |
-| `open_library` | `keyword?`, `turn_range?` (`"3"`, `"2-6"`, `"2..6"`) | shows the Tier-1 directory plus the matching Tier-2 immutable summaries |
-| `get_turn_raw` | `turn_id` (required), `offset?` (1-based line), `limit?` (≤ 300) | pages the lossless cold-ledger record of one turn; **boosts that turn's weight** |
-| `read_archived_output` | `archive_id` (required), `offset?`, `limit?`, `keyword?` | pages an oversized tool output that was archived to disk |
+| `open_library` | `library_id` (required) | expand one Tier-2 library into its Tier-1 turn summaries, ordered by recall count |
+| `get_turn_raw` | `turn_id` (required) | read the lossless cold-ledger raw record of one turn; bumps its disk `recall_count` |
+| `read_archived_output` | `archive_id` (required), optional `offset` / `limit` / `keyword` | **DSH compatibility layer** — page through an oversized tool output truncated to disk |
 
-All three are transient: their results are folded to a compact placeholder on the next turn, so a
-retrieval does not permanently inflate the context. The weight record survives the fold.
+The two resident tools keep the minimal v1.0.0 schema: a single required id. Paging is an
+internal safety limit, not a model-facing knob.
+
+**Transient read-back protocol.** A transient read result is kept in full for the current
+turn's continuous reasoning (cache-friendly, no amnesia); on the next turn its body is
+stripped to a minimal placeholder through a `SurfaceOp` replacement, preserving
+`tool_call` pairing — while the original stays in the append-only raw log.
 
 ### System prompt
 
 Two sections are injected (`strictGrounding` controls the first):
 
-1. **Strict Grounding Rule** — do not guess forgotten code, paths, flags, parameters, errors or
-   outputs; read the cold ledger instead; say "not recorded" rather than inventing.
+1. **Strict Grounding Rule** — do not guess forgotten code, paths, flags, parameters,
+   errors or outputs; expand the resident library or read the raw turn instead; say "not
+   recorded" rather than inventing.
 2. **Turn Index Contract** — at the very end of every reply, emit exactly one
-   `<turn_index>…</turn_index>` block (≤ `indexMaxChars` characters) with the topic, the key
-   changes/conclusions, and the important files, parameters, commands or errors. This block becomes
-   the only surviving detail once the turn leaves the hot window; without it a lower-quality
-   deterministic fallback is used.
+   `<turn_index>…</turn_index>` block (≤ `indexMaxChars` characters) with the topic, the
+   key changes/conclusions, and hard anchors (file paths, core function/class names,
+   error codes, final conclusion). This block becomes the Tier-1 summary once the turn
+   leaves the hot window.
 
 The tags are hidden from model-visible history by a plugin-owned message projection — the
 append-only log is never edited.
@@ -283,11 +282,11 @@ $DSH_HOME/plugins/index-context/archive/        # or ~/.dsh/plugins/index-contex
 ├── .index/<archive_id>.json                    # metadata for archived tool outputs
 └── <session-segment>/
     ├── <archive_id>.txt                        # verbatim archived tool output
-    └── index-session.json                      # engine state snapshot (weights, summaries)
+    └── index-session.json                      # engine state snapshot (summaries, libraries, recall_count)
 ```
 
-The snapshot is written with a 50 ms debounce and flushed on unload; on re-mount the engine restores
-it lazily, so a restart never re-ingests a turn or loses a weight.
+The snapshot is written with a 50 ms debounce and flushed on unload; on re-mount the
+engine restores it lazily, so a restart never re-ingests a turn or loses a recall count.
 
 ---
 
@@ -300,36 +299,37 @@ pnpm test        # vitest run
 pnpm build       # tsc -p tsconfig.build.json  → lib/
 ```
 
-CI (`.github/workflows/ci.yml`) runs typecheck, the full test suite, the build, and a smoke import of
-the built entry on Node 22 and 24.
-
-The suite covers the invariants that matter:
+CI (`.github/workflows/ci.yml`) runs typecheck, the full test suite, the build, and a
+smoke import of the built entry on Node 22 and 24.
 
 | file | invariant |
 | --- | --- |
-| `tests/kv-cache.test.ts` | a frozen checkpoint's prefix is **byte-identical** across later batches |
-| `tests/weights.test.ts` | read-back raises weight (capped), idle turns decay it to 0 |
-| `tests/overflow.test.ts` | one-shot archive on overflow/`/compact`, repeated triggers, zero loss, `overflowKeepTurns`, interrupted/missed turns indexed before replacement |
-| `tests/transient.test.ts` | read-back results fold on the next turn; tool outputs over the threshold go to disk |
-| `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence, config schema |
-| `tests/engine.test.ts` | ledger immutability, batch selection, directory grouping, options validation |
-| `tests/views.test.ts` | checkpoint/directory/placeholder rendering and marker escaping |
-| `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, keyword extraction, fallback |
+| `tests/kv-cache.test.ts` | immutable region of batch `k + 1` **starts byte-for-byte with batch `k`**; `2n - 1` freeze boundary; no `[weight`/dynamic field in the prefix |
+| `tests/weights.test.ts` | `get_turn_raw` bumps disk `recall_count` only; `[回读: Turn N]` anchor; `open_library` ranks by recall; `[库内回读权重: …]` pack weights |
+| `tests/overflow.test.ts` | no 80 % proactive compaction; collision packs everything into one library (old libraries merge sideways); interrupted/missed turns indexed first; zero loss |
+| `tests/transient.test.ts` | read-back results fold on the next turn; tool outputs over 2 KiB go to disk |
+| `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence, minimal tool schema |
+| `tests/engine.test.ts` | ledger immutability, `2n - 1` freeze rhythm, rolling, libraries, options validation |
+| `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping |
+| `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback |
 | `tests/tools-and-index.test.ts` | the three tools end-to-end through a real tool registry |
 
 ## Design notes
 
-- `src/core/` is pure TypeScript: no Cordis, no dsh runtime imports. It is unit-testable on its own
-  and portable to another harness.
-- `src/plugin/` is the Cordis adapter: `name`, `inject`, `Config`, `apply(ctx)`. It implements
-  `ctx.compaction` on its own fiber (so unload removes the service), registers the tools and the
-  system prompt section through `ctx.effect`, and intercepts `tools/post-execute`,
-  `agent/pre-step`, `agent/request-error` and `session/event`.
+- `src/core/` is pure TypeScript: no Cordis, no dsh runtime imports. It is unit-testable on
+  its own and portable to another harness.
+- `src/plugin/` is the Cordis adapter: `name`, `inject`, `Config`, `apply(ctx)`. It
+  implements `ctx.compaction` on its own fiber (so unload removes the service), registers
+  the tools and the system prompt section through `ctx.effect`, and intercepts
+  `tools/post-execute`, `agent/pre-step`, `agent/request-error` and `session/event`.
 - Surface folding uses the official shadow-price protocol: `compaction/prune` (with
-  `shadowedRange` / `shadowedSeqs` / `shadowedTokenCount`) immediately followed by a replacement
-  event carrying `surfaceOp: { op: 'replace', … }` and `sourceEventSeqs`. `ctx.tokenMeter` replay
-  therefore stays exact.
+  `shadowedRange` / `shadowedSeqs` / `shadowedTokenCount`) immediately followed by a
+  replacement event carrying `surfaceOp: { op: 'replace', … }` and `sourceEventSeqs`.
+  `ctx.tokenMeter` replay therefore stays exact.
+- `4241e75` behaviour is preserved: interrupted and pre-mount turns are adopted before any
+  replacement (zero loss), and a compaction checkpoint message is never ingested as user
+  input.
 
 ## License
 
-MIT © the dsh-plugin-index-context authors
+Apache-2.0 © the dsh-plugin-index-context authors — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

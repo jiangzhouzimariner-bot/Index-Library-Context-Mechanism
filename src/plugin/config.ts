@@ -1,5 +1,5 @@
 /**
- * Plugin configuration schema: the user-facing knobs of the indexed context plugin.
+ * Plugin configuration schema: three minimal knobs plus the grounding switch.
  *
  * @module dsh-plugin-index-context/plugin/config
  */
@@ -9,26 +9,21 @@ import type { IndexMode } from '../core/types.js'
 /** User-facing plugin configuration (all fields optional; defaults come from the schema). */
 export interface Config {
   /**
-   * `freeze` (default) archives in batches so the prompt prefix stays byte-stable
-   * for KV Cache hits; `rolling` archives the oldest turn every turn and keeps
-   * the hot window flat (sacrificing part of the prefix cache hits).
+   * `freeze` (default) keeps the prompt prefix byte-stable for KV Cache hits:
+   * the hot window fills to `2n - 1` turns, then freezes the oldest `n` in one
+   * shot. `rolling` slides the window every turn, which necessarily causes a big
+   * drop in prefix cache hit rate.
    */
   mode?: IndexMode
   /**
-   * Number of recent turns kept verbatim in the hot window. In `freeze` mode it
-   * is also the batch threshold: once the window exceeds it, the accumulated
-   * turns are frozen in one shot.
+   * Verbatim hot-window size `n`. In `freeze` mode the window holds up to
+   * `2n - 1` turns and archives the oldest `n` at once when full.
    */
   hotWindowTurns?: number
-  /**
-   * Newest hot turns kept verbatim when context pressure or `/compact` forces a
-   * one-shot archive. `0` (default) archives the whole window.
-   */
-  overflowKeepTurns?: number
-  /** Hard character limit for one immutable turn summary produced from `<turn_index>`. */
+  /** Hard character limit for one immutable Tier-1 turn summary produced from `<turn_index>`. */
   indexMaxChars?: number
   /**
-   * Inject the non-negotiable anti-hallucination rule into the system prompt.
+   * Inject the strict anti-hallucination rule into the system prompt.
    * Set to `false` to keep only the `<turn_index>` contract.
    */
   strictGrounding?: boolean
@@ -39,45 +34,24 @@ export const Config: z<Config> = z.object({
   mode: z
     .union([z.const('freeze'), z.const('rolling')])
     .default('freeze')
-    .description('Archival rhythm: "freeze" (default, KV-cache friendly batch freeze) or "rolling" (slide one turn at a time; sacrifices some prefix cache hits).'),
+    .description('Window rhythm: "freeze" (default, KV-cache friendly: fill to 2n-1 turns then freeze the oldest n) or "rolling" (slide one turn at a time; this necessarily causes a big drop in KV cache hit rate).'),
   hotWindowTurns: z
     .number()
-    .min(0)
+    .min(1)
     .step(1)
     .default(4)
-    .description('How many recent turns stay verbatim in the hot window; in freeze mode exceeding this threshold batch-archives the accumulated turns.'),
-  overflowKeepTurns: z
-    .number()
-    .min(0)
-    .step(1)
-    .default(0)
-    .description('Newest hot turns kept verbatim when context pressure or /compact triggers a one-shot archive. 0 archives the whole window.'),
+    .description('Verbatim hot-window size n. In freeze mode the window holds up to 2n-1 turns and freezes the oldest n in one shot when full.'),
   indexMaxChars: z
     .number()
     .min(16)
     .step(1)
     .default(200)
-    .description('Hard character limit for the single-turn immutable index summary; longer <turn_index> text is truncated.'),
+    .description('Hard character limit for one immutable Tier-1 turn summary; longer <turn_index> text is truncated.'),
   strictGrounding: z
     .boolean()
     .default(true)
-    .description('Inject the non-negotiable anti-hallucination rule (read the cold ledger instead of guessing). Set false to keep only the <turn_index> contract.'),
+    .description('Inject the strict anti-hallucination rule (read the cold ledger instead of guessing). Set false to keep only the <turn_index> contract.'),
 })
 
-/** Constant internal compatibility-layer threshold for tool output archiving (2 KiB). */
+/** Constant DSH compatibility-layer threshold for tool output archiving (2 KiB). */
 export const TOOL_OUTPUT_MAX_BYTES = 2048
-
-/** Default overflow retention (all but the newest 0 turns are archived in one shot). */
-export const OVERFLOW_KEEP_TURNS = 0
-
-/** Constant decay grace period in turns before a cold summary loses weight. */
-export const DECAY_GRACE_TURNS = 2
-
-/** Constant upper bound of mechanical weight. */
-export const MAX_WEIGHT = 5
-
-/** Constant initial mechanical weight for a freshly archived turn. */
-export const INITIAL_WEIGHT = 1
-
-/** Constant turns per Tier-1 library volume. */
-export const VOLUME_SIZE = 5

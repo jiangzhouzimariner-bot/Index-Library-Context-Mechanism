@@ -2,7 +2,7 @@
  * Cordis plugin lifecycle & mock integration tests.
  *
  * Covers:
- * - `Config` schema defaults (mode=freeze, hotWindowTurns=4, overflowKeepTurns=0,
+ * - `Config` schema defaults (mode=freeze, hotWindowTurns=4,
  *   indexMaxChars=200, strictGrounding=true) and validation errors;
  * - loading through a real Cordis context with the real dsh services;
  * - system prompt section (`<turn_index>` contract + strict grounding);
@@ -45,22 +45,20 @@ describe('plugin lifecycle: exports and Config schema', () => {
     expect(typeof plugin.Config).toBe('function')
   })
 
-  it('Config applies documented defaults: mode=freeze, hotWindowTurns=4, overflowKeepTurns=0, indexMaxChars=200, strictGrounding=true', () => {
+  it('Config applies documented defaults: mode=freeze, hotWindowTurns=4, indexMaxChars=200, strictGrounding=true', () => {
     const defaults = ConfigSchema({})
     expect(defaults).toEqual({
       mode: 'freeze',
       hotWindowTurns: 4,
-      overflowKeepTurns: 0,
       indexMaxChars: 200,
       strictGrounding: true,
     })
   })
 
   it('Config accepts both modes and custom numbers', () => {
-    expect(ConfigSchema({ mode: 'rolling', hotWindowTurns: 2, overflowKeepTurns: 1, indexMaxChars: 120, strictGrounding: false })).toEqual({
+    expect(ConfigSchema({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 120, strictGrounding: false })).toEqual({
       mode: 'rolling',
       hotWindowTurns: 2,
-      overflowKeepTurns: 1,
       indexMaxChars: 120,
       strictGrounding: false,
     })
@@ -70,8 +68,7 @@ describe('plugin lifecycle: exports and Config schema', () => {
     expect(() => ConfigSchema({ mode: 'other' as never })).toThrow()
     expect(() => ConfigSchema({ hotWindowTurns: 1.5 })).toThrow()
     expect(() => ConfigSchema({ indexMaxChars: 8 })).toThrow()
-    expect(() => ConfigSchema({ hotWindowTurns: -1 })).toThrow()
-    expect(() => ConfigSchema({ overflowKeepTurns: -1 })).toThrow()
+    expect(() => ConfigSchema({ hotWindowTurns: 0 })).toThrow()
   })
 })
 
@@ -89,7 +86,7 @@ describe('plugin lifecycle: load with real dsh services', () => {
     expect(typeof compaction.compactNow).toBe('function')
     expect(typeof compaction.compactRegion).toBe('function')
     expect(compaction.currentOptions.mode).toBe('freeze')
-    expect(compaction.currentOptions.freezeTurns).toBe(4)
+    expect(compaction.currentOptions.hotWindowTurns).toBe(4)
     expect(compaction.currentOptions.indexMaxChars).toBe(200)
 
     // The three retrieval tools are registered on the real tool registry.
@@ -132,11 +129,20 @@ describe('plugin lifecycle: load with real dsh services', () => {
       expect(def?.parameters).toMatchObject({ type: 'object' })
       expect(def?.output.schema).toBeDefined()
     }
-    // Required parameters are declared as expected.
+    // Minimal v1.0.0 schema: one required id per resident tool.
     const open = ctx.tools.get('open_library')
-    expect(JSON.stringify(open?.parameters)).not.toContain('"required":["keyword"]')
+    const openParams = JSON.stringify(open?.parameters)
+    expect(openParams).toContain('library_id')
+    expect(openParams).toContain('"required":["library_id"]')
+    // No legacy filter parameters leak into the schema.
+    expect(openParams).not.toContain('keyword')
+    expect(openParams).not.toContain('turn_range')
     const raw = ctx.tools.get('get_turn_raw')
-    expect(JSON.stringify(raw?.parameters)).toContain('turn_id')
+    const rawParams = JSON.stringify(raw?.parameters)
+    expect(rawParams).toContain('turn_id')
+    expect(rawParams).toContain('"required":["turn_id"]')
+    expect(rawParams).not.toContain('offset')
+    expect(rawParams).not.toContain('limit')
     const archive = ctx.tools.get('read_archived_output')
     expect(JSON.stringify(archive?.parameters)).toContain('archive_id')
   })
@@ -158,7 +164,7 @@ describe('plugin lifecycle: config hot-update via fiber.update', () => {
     // Compaction service was re-created with the new options.
     const compaction = ctx.get('compaction') as IndexContextCompactionEngine
     expect(compaction.currentOptions.mode).toBe('rolling')
-    expect(compaction.currentOptions.freezeTurns).toBe(2)
+    expect(compaction.currentOptions.hotWindowTurns).toBe(2)
     expect(compaction.currentOptions.indexMaxChars).toBe(64)
 
     // No duplicated tools or prompt sections after reload.
@@ -240,7 +246,7 @@ describe('plugin lifecycle: unload cleanup leaves no residue', () => {
     await harness.dispose()
     expect(ctx.get('compaction')).toBeUndefined()
     // Mount a fresh plugin instance on the same context (same services).
-    const again = ctx.plugin(plugin as never, { mode: 'freeze', freezeTurns: 2 } as never)
+    const again = ctx.plugin(plugin as never, { mode: 'freeze', hotWindowTurns: 2 } as never)
     await again
     expect(ctx.get('compaction')).toBeDefined()
     expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library', 'read_archived_output'])
@@ -286,7 +292,7 @@ describe('plugin lifecycle: session snapshot persistence across reload', () => {
       const { ToolOutputArchive } = await import('../src/core/archive.js')
       const copiedArchive = new ToolOutputArchive(`${secondHome}/archive`)
       const restoredZip = await copiedArchive.readSessionSnapshot('persist-session', 'index-session.json')
-      const restored = new IndexContextEngine({ mode: 'rolling', freezeTurns: 1, indexMaxChars: 120 }, copiedArchive)
+      const restored = new IndexContextEngine({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 120 }, copiedArchive)
       expect(restored.restoreSession(restoredZip)).toBe(true)
       expect(restored.archivedTurns('persist-session')).toEqual([1, 2])
       expect(restored.renderCheckpoint('persist-session')).toBe(checkpointBefore)
@@ -313,8 +319,8 @@ describe('plugin lifecycle: missing services keep the plugin pending (Cordis inj
 
 describe('plugin lifecycle: stack isolation', () => {
   it('two separate contexts keep independent engines and archives', async () => {
-    const a = await mountHarness(plugin, { mode: 'rolling', freezeTurns: 1 }, { sessionId: 'same-id' })
-    const b = await mountHarness(plugin, { mode: 'freeze', freezeTurns: 3 }, { sessionId: 'same-id' })
+    const a = await mountHarness(plugin, { mode: 'rolling', hotWindowTurns: 1 }, { sessionId: 'same-id' })
+    const b = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 3 }, { sessionId: 'same-id' })
     harnesses.push(a, b)
     appendUserMessage(a.session, 'only in A')
     appendUserMessage(b.session, 'only in B')

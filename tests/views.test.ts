@@ -13,8 +13,8 @@ import {
   renderArchivePlaceholder,
   renderCheckpointText,
   renderFoldedReadPlaceholder,
-  renderLibraryDirectory,
-  sortByPriority,
+  renderLibraryBlock,
+  sortByRecall,
 } from '../src/core/views.js'
 import { makeRawTurn } from './helpers.js'
 
@@ -175,39 +175,56 @@ describe('views: previews and placeholders', () => {
   })
 })
 
-describe('views: library directory and checkpoint text', () => {
-  it('renderLibraryDirectory shows an explicit empty directory', () => {
-    const text = renderLibraryDirectory([], 0, 2)
-    expect(text).toContain('archived turns: 0')
-    expect(text).toContain('active hot turns: 2')
-    expect(text).toContain('(empty')
+describe('views: library block and byte-locked checkpoint text', () => {
+  it('renderLibraryBlock renders one line per library with no running totals', () => {
+    const block = renderLibraryBlock([
+      { libraryId: 'lib_1-8', name: 'topic A / topic B', from: 1, to: 8, turnIds: [1, 2, 3, 4, 5, 6, 7, 8], recallCount: 3, packedAt: 1 },
+    ])
+    expect(block).toBe('lib_1-8 · turns 1-8 · topic A / topic B')
+    expect(block).not.toContain('archived turns')
+    expect(block).not.toContain('weight')
+    expect(renderLibraryBlock([])).toBe('')
   })
 
-  it('renderCheckpointText wraps directory and immutable tags', () => {
+  it('renderCheckpointText puts the library block first and the summaries after it, with no dynamic field', () => {
     const text = renderCheckpointText({
-      volumes: [{ volume: 1, from: 1, to: 2, topic: 'topic', highlights: [{ turnId: 2, weight: 3, text: 'hot point' }] }],
-      totalArchived: 2,
-      totalHot: 1,
+      libraries: [
+        { libraryId: 'lib_1-4', name: 'topic A', from: 1, to: 4, turnIds: [1, 2, 3, 4], recallCount: 2, packedAt: 1 },
+      ],
       summaries: [
-        { turnId: 1, text: 'one', source: 'model', frozenTag: '<turn_summary turn="1">one</turn_summary>' },
-        { turnId: 2, text: 'two', source: 'fallback', frozenTag: '<turn_summary turn="2">two</turn_summary>' },
+        { turnId: 5, text: 'five', source: 'model', frozenTag: '<turn_summary turn="5">five</turn_summary>' },
+        { turnId: 6, text: 'six', source: 'fallback', frozenTag: '<turn_summary turn="6">six</turn_summary>' },
       ],
     })
     expect(text.startsWith('<index_context_checkpoint>')).toBe(true)
-    expect(text).toContain('<library_index>')
-    expect(text).toContain('v1 · turns 1-2 · topic: topic')
-    expect(text).toContain('[weight 3] turn 2: hot point')
-    expect(text).toContain('<turn_summary turn="1">one</turn_summary>')
-    expect(text).toContain('<turn_summary turn="2">two</turn_summary>')
+    expect(text).toContain('<library_index>\nlib_1-4 · turns 1-4 · topic A\n</library_index>')
+    expect(text).toContain('<turn_summary turn="5">five</turn_summary>')
+    expect(text).toContain('<turn_summary turn="6">six</turn_summary>')
+    // The library block must come BEFORE the summaries.
+    expect(text.indexOf('<library_index>')).toBeLessThan(text.indexOf('<immutable_turn_summaries>'))
+    // No dynamic statistic anywhere before the hot window.
+    expect(text).not.toContain('archived turns')
+    expect(text).not.toContain('active hot turns')
+    expect(text).not.toContain('[weight')
+    expect(text).not.toContain('updated_at')
     expect(text).toContain('get_turn_raw')
     expect(text.endsWith('</index_context_checkpoint>')).toBe(true)
   })
 
-  it('sortByPriority orders by weight then newest turn', () => {
-    const make = (turnId: number, weight: number) => ({
-      turnId, text: 't', source: 'model' as const, tools: [], keywords: [], chars: 1, archived: true, weight, readCount: 0, idleTurns: 0,
+  it('renderCheckpointText omits the library block when no library exists yet', () => {
+    const text = renderCheckpointText({
+      libraries: [],
+      summaries: [{ turnId: 1, text: 'one', source: 'model', frozenTag: '<turn_summary turn="1">one</turn_summary>' }],
     })
-    const sorted = sortByPriority([make(1, 1), make(2, 3), make(3, 3), make(4, 0)])
+    expect(text).not.toContain('<library_index>')
+    expect(text).toContain('<immutable_turn_summaries>\n<turn_summary turn="1">one</turn_summary>\n</immutable_turn_summaries>')
+  })
+
+  it('sortByRecall orders by recall count then newest turn, for read-side views only', () => {
+    const make = (turnId: number, recallCount: number) => ({
+      turnId, text: 't', source: 'model' as const, tools: [], keywords: [], chars: 1, archived: true, recalledTurnIds: [], recallCount,
+    })
+    const sorted = sortByRecall([make(1, 1), make(2, 3), make(3, 3), make(4, 0)])
     expect(sorted.map(item => item.turnId)).toEqual([3, 2, 1, 4])
   })
 })

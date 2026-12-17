@@ -108,16 +108,17 @@ describe('model-authored index: <turn_index> parsing and fallback at plugin leve
       reply: `r${index + 1} <turn_index>summary ${index + 1}</turn_index>`,
     }))
 
-    // freeze mode, hotWindowTurns=3: no archive through turn 3; turn 4 archives turns 1-3 in a batch.
+    // freeze mode, hotWindowTurns=3 -> capacity 2n-1 = 5: no archive through turn 4;
+    // turn 5 freezes turns 1-3 in one batch and leaves 4-5 hot.
     const freeze = await boot({ mode: 'freeze', hotWindowTurns: 3, indexMaxChars: 160 }, 'freeze-mode')
     const freezeEngine = (freeze.ctx.compaction as IndexContextCompactionEngine).currentEngine
-    for (const [index, turn] of trace(3).entries()) {
-      await simulateTurn(freeze.ctx, freeze.agent, index + 1, turn)
+    for (let turn = 1; turn <= 4; turn += 1) {
+      await simulateTurn(freeze.ctx, freeze.agent, turn, trace(4)[turn - 1] as never)
       expect(freezeEngine.archivedTurns('freeze-mode')).toEqual([])
     }
-    await simulateTurn(freeze.ctx, freeze.agent, 4, trace(4)[3] as never)
+    await simulateTurn(freeze.ctx, freeze.agent, 5, trace(5)[4] as never)
     expect(freezeEngine.archivedTurns('freeze-mode')).toEqual([1, 2, 3])
-    expect(freezeEngine.hotTurns('freeze-mode')).toEqual([4])
+    expect(freezeEngine.hotTurns('freeze-mode')).toEqual([4, 5])
 
     // rolling mode, hotWindowTurns=3: turn 4 archives only turn 1 (one-at-a-time sliding).
     const rolling = await boot({ mode: 'rolling', hotWindowTurns: 3, indexMaxChars: 160 }, 'rolling-mode')

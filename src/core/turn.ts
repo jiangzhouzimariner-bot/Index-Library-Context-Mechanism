@@ -19,6 +19,8 @@ export interface RawTurnBuilder {
   endedAt?: number
   /** Set when the turn never received a `turn/end` and was rebuilt from the log. */
   partial?: true
+  /** Turns this turn read back through a retrieval tool (captured mechanically). */
+  recalledTurnIds?: number[]
 }
 
 /**
@@ -54,6 +56,9 @@ export function finalizeRawTurn(builder: RawTurnBuilder): RawTurnRecord {
     ...builder.startedAt === undefined ? {} : { startedAt: builder.startedAt },
     ...builder.endedAt === undefined ? {} : { endedAt: builder.endedAt },
     ...builder.partial === true ? { partial: true } : {},
+    ...builder.recalledTurnIds === undefined || builder.recalledTurnIds.length === 0
+      ? {}
+      : { recalledTurnIds: Object.freeze([...new Set(builder.recalledTurnIds)].sort((a, b) => a - b)) },
   })
 }
 
@@ -119,6 +124,18 @@ export function applyTurnEvent(builder: RawTurnBuilder, event: TurnEventInput): 
         callId,
         isError,
       })
+      // A successful `get_turn_raw` call is a mechanical read-back: its target
+      // turn id goes into the read-back anchor. Same rule as the live adapter.
+      if (call?.name === 'get_turn_raw' && !isError) {
+        try {
+          const parsed = JSON.parse(call.arguments) as { turn_id?: unknown }
+          if (typeof parsed.turn_id === 'number' && Number.isSafeInteger(parsed.turn_id) && parsed.turn_id > 0) {
+            builder.recalledTurnIds = [...(builder.recalledTurnIds ?? []), parsed.turn_id]
+          }
+        } catch {
+          // Malformed arguments never break the reducer.
+        }
+      }
       return
     }
     case 'assistant/message': {

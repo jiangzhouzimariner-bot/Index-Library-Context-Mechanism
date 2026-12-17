@@ -43,6 +43,25 @@ export function stripTurnIndexTags(text: string): string {
     .trim()
 }
 
+/** Opening marker of the mechanically written read-back anchor. */
+export const RECALL_ANCHOR_OPEN = '[回读:'
+
+/**
+ * Render the read-back anchor a summary starts with.
+ *
+ * The adapter records, mechanically, which historical turns this turn read back
+ * through a retrieval tool. The anchor is hard-written here — never authored by
+ * the model — so the frozen summary states its own provenance.
+ *
+ * @param turnIds - recalled turn ids; duplicates are collapsed and sorted.
+ * @returns the anchor text, or an empty string when nothing was read back.
+ */
+export function renderRecallAnchor(turnIds: readonly number[]): string {
+  const unique = [...new Set(turnIds.filter(id => Number.isSafeInteger(id) && id > 0))].sort((a, b) => a - b)
+  if (unique.length === 0) return ''
+  return `${RECALL_ANCHOR_OPEN} ${unique.map(id => `Turn ${id}`).join(', ')}]`
+}
+
 /**
  * Extract the last `<turn_index>` block from an assistant reply.
  * @param text - final assistant reply text.
@@ -95,15 +114,27 @@ export function generateTurnSummary(
   turn: RawTurnRecord,
   maxChars: number,
 ): { readonly text: string; readonly source: 'model' | 'fallback' } {
+  const anchor = renderRecallAnchor(turn.recalledTurnIds ?? [])
+  const body = generateSummaryBody(turn, maxChars)
+  // The anchor is prepended after the body is truncated so it is never cut off:
+  // it is the one part of the summary the code, not the model, authored.
+  const composed = anchor.length === 0 ? body.text : `${anchor} ${body.text}`
+  return { text: sanitizeSummaryBody(hardTruncateChars(composed, maxChars + anchor.length)), source: body.source }
+}
+
+/** Generate the summary body (no read-back anchor) for one turn. */
+function generateSummaryBody(
+  turn: RawTurnRecord,
+  maxChars: number,
+): { readonly text: string; readonly source: 'model' | 'fallback' } {
   const candidates = [turn.finalAssistantText, ...turn.assistantTexts.slice().reverse()]
   for (const candidate of candidates) {
     const extracted = extractTurnIndex(candidate, maxChars)
     if (extracted !== undefined) {
-      return { text: sanitizeSummaryBody(extracted), source: 'model' }
+      return { text: extracted, source: 'model' }
     }
   }
-  const fallback = extractFallbackSummary(turn, maxChars)
-  return { text: sanitizeSummaryBody(fallback), source: 'fallback' }
+  return { text: extractFallbackSummary(turn, maxChars), source: 'fallback' }
 }
 
 /** Make sure summary text cannot terminate the checkpoint tag that carries it. */
@@ -139,7 +170,7 @@ export function uniqueToolNames(turn: RawTurnRecord): string[] {
   return [...seen]
 }
 
-/** Build the machine-parseable, byte-stable Tier-2 summary tag for one turn. */
+/** Build the machine-parseable, byte-stable Tier-1 summary tag for one turn. */
 export function renderTurnSummaryTag(turnId: number, text: string): string {
   return `<turn_summary turn="${turnId}">${text}</turn_summary>`
 }
