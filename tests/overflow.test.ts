@@ -504,3 +504,41 @@ describe('overflow: weighted pack carries recall weights and folds every hot tur
     }
   })
 })
+
+describe('overflow: a folded Tier-1 summary never reappears as a standalone tag', () => {
+  it('a second collision checkpoint carries only the merged library, not folded tags', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'folded-tag-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    for (let turn = 1; turn <= 4; turn += 1) {
+      await simulateTurn(ctx, agent, turn, { userText: `q ${turn} ${'y'.repeat(200)}`, reply: `r${turn} <turn_index>outcome ${turn}</turn_index>` })
+    }
+    // First collision: turns 1-4 freeze and pack into lib_1-4.
+    beginTurn(session, 5)
+    await runPreStep(ctx, agent, 5)
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+    finishTurn(session, 5, 1, 'r5 <turn_index>outcome 5</turn_index>')
+    await simulateTurn(ctx, agent, 6, { userText: 'q 6', reply: 'r6 <turn_index>outcome 6</turn_index>' })
+    // Second collision: turns 5-6 join and old lib_1-4 merges sideways into lib_1-6.
+    beginTurn(session, 7)
+    await runPreStep(ctx, agent, 7)
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+
+    const nodes = [...session.surface.nodes]
+    const checkpointTexts = nodes
+      .map(seq => session.eventAt(seq))
+      .filter(event => event?.type === 'user/message')
+      .map(event => event.type === 'user/message'
+        ? event.data.content.map(block => block.type === 'text' ? block.text : '').join('')
+        : '')
+      .filter(text => text.includes('<index_context_checkpoint>'))
+    expect(checkpointTexts).toHaveLength(2)
+    // The second node is the merged library only; turns 5 and 6 are folded into
+    // it and must not also appear as standalone <turn_summary> tags.
+    expect(checkpointTexts[1]).toContain('lib_1-6 · turns 1-6 ·')
+    expect(checkpointTexts[1]).not.toContain('<turn_summary')
+    // The first node is untouched.
+    expect(checkpointTexts[0]).toContain('lib_1-4 · turns 1-4 ·')
+  })
+})

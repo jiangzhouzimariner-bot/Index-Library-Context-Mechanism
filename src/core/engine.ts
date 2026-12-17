@@ -636,9 +636,14 @@ export class IndexContextEngine {
   /**
    * Render the checkpoint for one newly frozen batch.
    *
-   * The new node carries the library block plus only the tags of `turnIds`, so a
-   * previously written node never has to be rewritten. The tags themselves are
-   * the exact frozen strings, which is what makes the concatenation append-only.
+   * The new node carries the library block plus only the tags of `turnIds` that
+   * are NOT folded into a library, so a previously written node never has to be
+   * rewritten. The tags themselves are the exact frozen strings, which is what
+   * makes the concatenation append-only.
+   *
+   * After a collision pack every summary is folded (`state.folded`), so this
+   * returns a library-only checkpoint — the folded tags must not reappear as
+   * standalone Tier-1 summaries in the new node.
    * @param sessionId - owning session.
    * @param turnIds - turns frozen by this batch.
    */
@@ -647,7 +652,7 @@ export class IndexContextEngine {
     if (state === undefined) return renderCheckpointText({ libraries: [], summaries: [] })
     const wanted = new Set(turnIds)
     const batch = [...state.summaries.values()]
-      .filter(record => wanted.has(record.turnId))
+      .filter(record => wanted.has(record.turnId) && !state.folded.has(record.turnId))
       .sort((a, b) => a.turnId - b.turnId)
     return renderCheckpointText({
       libraries: state.libraries,

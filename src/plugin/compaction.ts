@@ -460,13 +460,10 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       this.pendingArchived.delete(sessionId)
       return null
     }
-    // A library pack means the whole archive is being replaced as the merged
-    // Tier-2 block, so render the full checkpoint; a regular freeze batch only
-    // appends its own Tier-1 tags to a fresh node.
-    const checkpointText = this.engine.libraries(sessionId).length > 0
-      && pendingTurns.size === this.engine.archivedTurns(sessionId).length
-      ? this.engine.renderCheckpoint(sessionId)
-      : this.engine.renderBatchCheckpoint(sessionId, [...pendingTurns])
+    // `renderBatchCheckpoint` skips turns already folded into a library, so a
+    // collision batch (every turn folded) yields a library-only checkpoint and
+    // a regular freeze batch yields the new Tier-1 tags. No heuristic needed.
+    const checkpointText = this.engine.renderBatchCheckpoint(sessionId, [...pendingTurns])
     const owner = findOpenTurn(events)
     const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, {
       owner,
