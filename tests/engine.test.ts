@@ -1,0 +1,537 @@
+/**
+ * Pure engine tests for the two-tier indexed context state machine.
+ */
+import { describe, expect, it } from 'vitest'
+import { IndexContextEngine, TRANSIENT_READ_TOOLS } from '../src/core/engine.js'
+import { ToolOutputArchive } from '../src/core/archive.js'
+import { hotWindowCapacity, resolveIndexContextOptions } from '../src/core/types.js'
+import type { IndexContextOptions } from '../src/core/types.js'
+import { makeTempDir, cleanupTempDir, makeRawTurn } from './helpers.js'
+
+function newEngine(options: IndexContextOptions, root?: string): IndexContextEngine {
+  return new IndexContextEngine(options, new ToolOutputArchive(root ?? makeTempDir()))
+}
+
+describe('IndexContextEngine: option resolution', () => {
+  it('applies documented defaults', () => {
+    const resolved = resolveIndexContextOptions()
+    expect(resolved.mode).toBe('freeze')
+    expect(resolved.hotWindowTurns).toBe(4)
+    expect(resolved.indexMaxChars).toBe(200)
+    expect(resolved.toolOutputMaxBytes).toBe(2048)
+  })
+
+  it('rejects invalid mode and out-of-range numbers', () => {
+    expect(() => resolveIndexContextOptions({ mode: 'weird' as never })).toThrow(/mode must be/)
+    expect(() => resolveIndexContextOptions({ hotWindowTurns: 0 })).toThrow(/hotWindowTurns/)
+    expect(() => resolveIndexContextOptions({ indexMaxChars: 4 })).toThrow(/indexMaxChars/)
+    expect(() => resolveIndexContextOptions({ toolOutputMaxBytes: 10 })).toThrow(/toolOutputMaxBytes/)
+  })
+
+  it('freeze capacity is exactly 2n - 1; rolling is n', () => {
+    const freeze = resolveIndexContextOptions({ mode: 'freeze', hotWindowTurns: 4 })
+    expect(hotWindowCapacity(freeze)).toBe(7)
+    const rolling = resolveIndexContextOptions({ mode: 'rolling', hotWindowTurns: 4 })
+    expect(hotWindowCapacity(rolling)).toBe(4)
+  })
+})
+
+describe('IndexContextEngine: cold ledger and raw turns', () => {
+  it('keeps every raw turn losslessly and paginates get_turn_raw', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 1, mode: 'rolling' }, root)
+      engine.ingestTurn('s1', makeRawTurn(1, {
+        userText: 'first request',
+        toolCalls: [{ callId: 'c1', name: 'read', arguments: '{"path":"a.ts"}' }],
+        toolResults: [{ callId: 'c1', name: 'read', text: 'file content line', isError: false }],
+        finalAssistantText: 'answer <turn_index>turn one index</turn_index>',
+      }))
+      engine.ingestTurn('s1', makeRawTurn(2, { finalAssistantText: 'second <turn_index>turn two index</turn_index>' }))
+      expect(engine.hasRawTurn('s1', 1)).toBe(true)
+      expect(engine.ledgerSize('s1')).toBe(2)
+      const page = engine.getTurnRaw('s1', 1, { offset: 1, limit: 3 })
+      expect(page).toBeDefined()
+      expect(page?.offset).toBe(1)
+      expect(page?.returnedLines).toBe(3)
+      expect(page?.nextOffset).toBe(4)
+      expect(page?.text).toContain('[turn 1]')
+      // Reading a non-existent turn returns undefined.
+      expect(engine.getTurnRaw('s1', 99)).toBeUndefined()
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('rejects duplicate or invalid turn ids (raw turns are immutable)', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      engine.ingestTurn('s1', makeRawTurn(1))
+      expect(() => engine.ingestTurn('s1', makeRawTurn(1))).toThrow(/immutable/)
+      expect(() => engine.ingestTurn('s1', makeRawTurn(0))).toThrow(/positive integer/)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('isolates sessions by sessionId', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      engine.ingestTurn('a', makeRawTurn(1, { finalAssistantText: 'A <turn_index>alpha</turn_index>' }))
+      engine.ingestTurn('b', makeRawTurn(1, { finalAssistantText: 'B <turn_index>beta</turn_index>' }))
+      engine.overflow('b', 'overflow', 0)
+      expect(engine.archivedTurns('a')).toEqual([])
+      expect(engine.archivedTurns('b')).toEqual([1])
+      expect(engine.summaryOf('b', 1)?.text).toBe('beta')
+      expect(engine.summaryOf('a', 1)?.text).toBe('alpha')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: freeze (2n-1) vs rolling window rhythm', () => {
+  it('freeze fills to 2n-1 and then freezes the oldest n at once', () => {
+    const root = makeTempDir()
+    try {
+      // n = 3 -> capacity 5; on the 5th ingest the oldest 3 freeze.
+      const engine = newEngine({ mode: 'freeze', hotWindowTurns: 3 }, root)
+      for (let turn = 1; turn <= 4; turn += 1) {
+        const decision = engine.ingestTurn('s', makeRawTurn(turn, { finalAssistantText: `<turn_index>idx ${turn}</turn_index>` }))
+        expect(decision.turnIds).toEqual([])
+      }
+      expect(engine.hotTurns('s')).toEqual([1, 2, 3, 4])
+      // The 5th turn reaches 2n-1 = 5: turns 1-3 freeze, turns 4-5 stay hot.
+      const decision = engine.ingestTurn('s', makeRawTurn(5, { finalAssistantText: '<turn_index>idx 5</turn_index>' }))
+      expect(decision.reason).toBe('freeze')
+      expect(decision.turnIds).toEqual([1, 2, 3])
+      expect(engine.hotTurns('s')).toEqual([4, 5])
+      expect(engine.archivedTurns('s')).toEqual([1, 2, 3])
+      // Grow back to 2n-1 = 5 again (4,5,6,7,8): turns 6 and 7 do not freeze,
+      // turn 8 makes five hot turns and freezes the oldest three (4,5,6).
+      expect(engine.ingestTurn('s', makeRawTurn(6, { finalAssistantText: '<turn_index>idx 6</turn_index>' })).turnIds).toEqual([])
+      expect(engine.ingestTurn('s', makeRawTurn(7, { finalAssistantText: '<turn_index>idx 7</turn_index>' })).turnIds).toEqual([])
+      expect(engine.hotTurns('s')).toEqual([4, 5, 6, 7])
+      const second = engine.ingestTurn('s', makeRawTurn(8, { finalAssistantText: '<turn_index>idx 8</turn_index>' }))
+      expect(second.turnIds).toEqual([4, 5, 6])
+      expect(engine.hotTurns('s')).toEqual([7, 8])
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('freeze with hotWindowTurns=1 (capacity 1) freezes each turn as it arrives', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ mode: 'freeze', hotWindowTurns: 1 }, root)
+      expect(engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: '<turn_index>one</turn_index>' })).turnIds).toEqual([1])
+      expect(engine.hotTurns('s')).toEqual([])
+      expect(engine.archivedTurns('s')).toEqual([1])
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('rolling mode archives the oldest turn on every turn past the window', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ mode: 'rolling', hotWindowTurns: 2 }, root)
+      expect(engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: '<turn_index>one</turn_index>' })).turnIds).toEqual([])
+      expect(engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: '<turn_index>two</turn_index>' })).turnIds).toEqual([])
+      expect(engine.hotTurns('s')).toEqual([1, 2])
+      const d3 = engine.ingestTurn('s', makeRawTurn(3, { finalAssistantText: '<turn_index>three</turn_index>' }))
+      expect(d3).toEqual({ turnIds: [1], reason: 'rolling' })
+      expect(engine.hotTurns('s')).toEqual([2, 3])
+      const d4 = engine.ingestTurn('s', makeRawTurn(4, { finalAssistantText: '<turn_index>four</turn_index>' }))
+      expect(d4).toEqual({ turnIds: [2], reason: 'rolling' })
+      expect(engine.hotTurns('s')).toEqual([3, 4])
+      expect(engine.archivedTurns('s')).toEqual([1, 2])
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: overflow one-shot archive', () => {
+  it('archives the whole hot window at once and drops the context size', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, root)
+      for (let turn = 1; turn <= 6; turn += 1) {
+        engine.ingestTurn('s', makeRawTurn(turn, {
+          userText: `long user request number ${turn} `.repeat(20),
+          finalAssistantText: `long reply ${turn} `.repeat(30) + `<turn_index>compact summary ${turn}</turn_index>`,
+        }))
+      }
+      expect(engine.hotTurns('s')).toHaveLength(6)
+      const outcome = engine.overflow('s', 'overflow', 0)
+      expect(outcome.archivedTurnIds).toEqual([1, 2, 3, 4, 5, 6])
+      expect(outcome.hotTurnIds).toEqual([])
+      expect(engine.ledgerSize('s')).toBe(6)
+      expect(engine.archivedTurns('s')).toEqual([1, 2, 3, 4, 5, 6])
+      const checkpoint = engine.renderCheckpoint('s')
+      expect(checkpoint.length).toBeLessThan(6000)
+      expect(checkpoint.match(/<turn_summary /g)).toHaveLength(6)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('keeps the newest keepTurns and is idempotent on repeated calls', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10 }, root)
+      for (let turn = 1; turn <= 5; turn += 1) engine.ingestTurn('s', makeRawTurn(turn))
+      const first = engine.overflow('s', 'overflow', 1)
+      expect(first.archivedTurnIds).toEqual([1, 2, 3, 4])
+      expect(engine.hotTurns('s')).toEqual([5])
+      const second = engine.overflow('s', 'overflow', 1)
+      expect(second.archivedTurnIds).toEqual([])
+      expect(engine.hotTurns('s')).toEqual([5])
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: mechanical recall counters (disk-only)', () => {
+  it('get_turn_raw and readBack increment recallCount; summaries never change', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 2 }, root)
+      for (let turn = 1; turn <= 4; turn += 1) {
+        engine.ingestTurn('s', makeRawTurn(turn, { finalAssistantText: `<turn_index>idx ${turn}</turn_index>` }))
+      }
+      const before = engine.summaryOf('s', 1)?.text
+      const beforeTag = renderTag(engine, 's', 1)
+      expect(engine.recallCount('s', 1)).toBe(0)
+      engine.getTurnRaw('s', 1, { offset: 1, limit: 5 })
+      expect(engine.recallCount('s', 1)).toBe(1)
+      engine.readBack('s', 1)
+      engine.readBack('s', 1)
+      expect(engine.recallCount('s', 1)).toBe(3)
+      expect(engine.summaryOf('s', 1)?.recallCount).toBe(3)
+      // The frozen summary bytes and tag are untouched.
+      expect(engine.summaryOf('s', 1)?.text).toBe(before)
+      expect(renderTag(engine, 's', 1)).toBe(beforeTag)
+      // Nothing in the checkpoint carries the counter or a weight.
+      const checkpoint = engine.renderCheckpoint('s')
+      expect(checkpoint).not.toContain('recall')
+      expect(checkpoint).not.toContain('[weight')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('does not count a read of a turn that is not in the ledger', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10 }, root)
+      engine.ingestTurn('s', makeRawTurn(1))
+      expect(engine.readBack('s', 99)).toBe(0)
+      expect(engine.recallCount('s', 99)).toBe(0)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: Tier-2 libraries and open_library', () => {
+  it('packLibrary merges every Tier-1 summary into one library and folds their tags out of the prefix', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 120 }, root)
+      for (let turn = 1; turn <= 4; turn += 1) {
+        engine.ingestTurn('s', makeRawTurn(turn, {
+          userText: `request ${turn}`,
+          finalAssistantText: `done <turn_index>topic number ${turn}</turn_index>`,
+        }))
+      }
+      engine.overflow('s', 'manual', 0)
+      expect(engine.libraries('s')).toEqual([])
+      const packed = engine.packLibrary('s')
+      expect(packed.packedLibraries).toHaveLength(1)
+      const library = packed.packedLibraries[0]
+      expect(library?.libraryId).toBe('lib_1-4')
+      expect(library?.from).toBe(1)
+      expect(library?.to).toBe(4)
+      expect(library?.turnIds).toEqual([1, 2, 3, 4])
+      expect(library?.name.length).toBeGreaterThan(0)
+      // The checkpoint now shows the library line and folded tags are gone.
+      const checkpoint = engine.renderCheckpoint('s')
+      expect(checkpoint).toContain('<library_index>')
+      expect(checkpoint).toContain('lib_1-4 · turns 1-4 ·')
+      expect(engine.renderImmutableSummaries('s')).toBe('')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('openLibrary(libraryId) expands a library ranked by recall; unknown ids are explicit', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 120 }, root)
+      for (let turn = 1; turn <= 3; turn += 1) {
+        engine.ingestTurn('s', makeRawTurn(turn, { finalAssistantText: `<turn_index>topic ${turn}</turn_index>` }))
+      }
+      engine.overflow('s', 'manual', 0)
+      engine.packLibrary('s')
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      const opened = engine.openLibrary('s', { libraryId: 'lib_1-3' })
+      expect(opened.libraryId).toBe('lib_1-3')
+      expect(opened.matchedTurnIds[0]).toBe(2)
+      expect(opened.text).toContain('Library lib_1-3 · turns 1-3')
+      expect(opened.text).toContain('recalled 2x')
+      // Listing with no id shows the available libraries.
+      expect(engine.openLibrary('s').text).toContain('lib_1-3')
+      const unknown = engine.openLibrary('s', { libraryId: 'lib_9-9' })
+      expect(unknown.libraryId).toBeUndefined()
+      expect(unknown.text).toContain('Unknown library_id')
+      // An unknown session is explicit and empty.
+      const fresh = engine.openLibrary('unknown')
+      expect(fresh.text).toContain('No library')
+      expect(fresh.matchedTurnIds).toEqual([])
+      expect(engine.archivedTurns('unknown')).toEqual([])
+      expect(engine.hotTurns('unknown')).toEqual([])
+      expect(engine.listSummaries('unknown')).toEqual([])
+      expect(engine.ledgerSize('unknown')).toBe(0)
+      expect(engine.hasSession('unknown')).toBe(false)
+      expect(engine.renderImmutableSummaries('unknown')).toBe('')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('renderPackWeights summarizes disk recall counts for a pack prompt', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10 }, root)
+      for (let turn = 1; turn <= 3; turn += 1) engine.ingestTurn('s', makeRawTurn(turn))
+      expect(engine.renderPackWeights('s')).toBe('')
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      engine.readBack('s', 1)
+      const weights = engine.renderPackWeights('s')
+      expect(weights).toContain('Turn 2 (被回读 2次)')
+      expect(weights).toContain('Turn 1 (被回读 1次)')
+      expect(weights.indexOf('Turn 2')).toBeLessThan(weights.indexOf('Turn 1'))
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: tool output truncation to disk and archive reads', () => {
+  it('archives outputs larger than the threshold and keeps a compact placeholder', async () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      const big = Array.from({ length: 120 }, (_, i) => `line ${i + 1}: ${'payload '.repeat(12)}`).join('\n')
+      expect(Buffer.byteLength(big, 'utf8')).toBeGreaterThan(2048)
+      const decision = await engine.ingestToolOutput('s-tool', { toolName: 'bash', callId: 'c1', text: big })
+      expect(decision.archived).toBe(true)
+      const archiveId = decision.archive?.archiveId
+      expect(archiveId).toMatch(/^arc_[a-f0-9]{12}_[a-f0-9]{6}$/)
+      expect(decision.content).toContain('archive_id=')
+      expect(decision.content).toContain(archiveId as string)
+      expect(decision.content).toContain(`bytes=${Buffer.byteLength(big, 'utf8')}`)
+      expect(decision.content).toContain('read_archived_output')
+      // The model-facing placeholder is drastically smaller than the original.
+      expect(Buffer.byteLength(decision.content, 'utf8')).toBeLessThan(2048)
+      // Full original text lives on disk, isolated per session.
+      expect(decision.archive?.path).toContain('s-tool')
+      const page = await engine.readArchivedOutput(archiveId as string, { offset: 1, limit: 4 })
+      expect(page?.page.totalLines).toBe(120)
+      expect(page?.page.returnedLines).toBe(4)
+      expect(page?.page.nextOffset).toBe(5)
+      expect(page?.text).toContain('line 1:')
+      expect(page?.meta.toolName).toBe('bash')
+      const tail = await engine.readArchivedOutput(archiveId as string, { offset: 119, limit: 10 })
+      expect(tail?.page.returnedLines).toBe(2)
+      expect(tail?.page.nextOffset).toBeNull()
+      const keyword = await engine.readArchivedOutput(archiveId as string, { keyword: 'line 42:' })
+      expect(keyword?.page.totalMatches).toBe(1)
+      expect(keyword?.page.text).toContain('line 42:')
+      expect(keyword?.page.text).toContain('42: line 42:') // 1-based original line number prefix
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('leaves outputs at or under the threshold untouched', async () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      const small = 'x'.repeat(2048)
+      const decision = await engine.ingestToolOutput('s', { toolName: 'read', callId: 'c1', text: small })
+      expect(decision.archived).toBe(false)
+      expect(decision.content).toBe(small)
+      expect(decision.archive).toBeUndefined()
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('never archives transient read-back tools (no recursive archiving)', async () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      for (const tool of TRANSIENT_READ_TOOLS) {
+        const text = 'y'.repeat(5000)
+        const decision = await engine.ingestToolOutput('s', { toolName: tool, callId: 'c1', text })
+        expect(decision.archived).toBe(false)
+        expect(decision.content).toBe(text)
+      }
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('unknown archive ids and unsafe ids return undefined', async () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      expect(await engine.readArchivedOutput('arc_000000000000_000000')).toBeUndefined()
+      expect(await engine.readArchivedOutput('../../etc/passwd')).toBeUndefined()
+      expect(await engine.readArchivedOutput('arc_zzzzzzzzzzzz_zzzzzz')).toBeUndefined()
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('isolates archived payloads by session id on disk', async () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      const first = await engine.ingestToolOutput('session/a', { toolName: 'bash', callId: 'c1', text: 'A'.repeat(3000) })
+      const second = await engine.ingestToolOutput('session/b', { toolName: 'bash', callId: 'c2', text: 'B'.repeat(3000) })
+      expect(first.archive?.path).not.toBe(second.archive?.path)
+      expect(engine.archive.sessionDir('session/a')).not.toBe(engine.archive.sessionDir('session/b'))
+      const page = await engine.readArchivedOutput(first.archive?.archiveId as string, { offset: 1, limit: 1 })
+      expect(page?.page.text).toBe('A'.repeat(3000))
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: snapshot persistence', () => {
+  it('round-trips a session snapshot through JSON and never overwrites existing state', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 80 }, root)
+      for (let turn = 1; turn <= 5; turn += 1) {
+        engine.ingestTurn('s', makeRawTurn(turn, { finalAssistantText: `<turn_index>idx ${turn}</turn_index>` }))
+      }
+      engine.readBack('s', 1)
+      engine.overflow('s', 'manual', 0)
+      engine.packLibrary('s')
+      const snapshot = JSON.parse(JSON.stringify(engine.snapshotSession('s')))
+      const restored = newEngine({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 80 }, root)
+      expect(restored.restoreSession(snapshot)).toBe(true)
+      expect(restored.hotTurns('s')).toEqual(engine.hotTurns('s'))
+      expect(restored.archivedTurns('s')).toEqual(engine.archivedTurns('s'))
+      expect(restored.libraries('s').map(item => item.libraryId)).toEqual(engine.libraries('s').map(item => item.libraryId))
+      expect(restored.recallCount('s', 1)).toBe(engine.recallCount('s', 1))
+      expect(restored.renderCheckpoint('s')).toBe(engine.renderCheckpoint('s'))
+      // A second restore into a session that already exists is refused.
+      expect(restored.restoreSession(snapshot)).toBe(false)
+      // Malformed snapshots are refused.
+      expect(restored.restoreSession(null)).toBe(false)
+      expect(restored.restoreSession({ version: 2 })).toBe(false)
+      expect(restored.restoreSession({ version: 1, sessionId: 'x', turns: 'no', hot: [], summaries: [] })).toBe(false)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: transient read tracking', () => {
+  it('records transient read observations and filters by turn', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({}, root)
+      engine.recordTransientRead('s', { turnId: 3, toolName: 'open_library' })
+      engine.recordTransientRead('s', { turnId: 5, toolName: 'get_turn_raw', ordinal: 42 })
+      expect(engine.transientReadsBefore('s', 4)).toHaveLength(1)
+      expect(engine.transientReadsBefore('s', 6)).toHaveLength(2)
+      expect(engine.transientReadsBefore('s', 1)).toHaveLength(0)
+      expect(engine.foldPlaceholder('open_library', 3)).toContain('open_library')
+      expect(engine.foldPlaceholder('get_turn_raw')).toContain('get_turn_raw')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+/** Render the frozen tag of one archived turn through the immutable block. */
+function renderTag(engine: IndexContextEngine, sessionId: string, turnId: number): string {
+  const text = engine.summaryOf(sessionId, turnId)?.text ?? ''
+  return `<turn_summary turn="${turnId}">${text}</turn_summary>`
+}
+
+describe('IndexContextEngine: mechanical recall guides the pack (bug fixes)', () => {
+  it('libraryName ranks by disk recall count first, not summary length', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 200 }, root)
+      // turn 1 is long (biggest chars), turn 2 is short but gets recalled most.
+      engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: `<turn_index>${'a'.repeat(120)}</turn_index>` }))
+      engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: '<turn_index>short recalled item</turn_index>' }))
+      engine.ingestTurn('s', makeRawTurn(3, { finalAssistantText: '<turn_index>medium plain item</turn_index>' }))
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      const packed = engine.packLibrary('s')
+      const name = packed.packedLibraries[0]?.name ?? ''
+      expect(name.startsWith('short recalled item')).toBe(true)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('packLibrary returns the [库内回读权重: …] line derived from the disk counters', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10 }, root)
+      for (let turn = 1; turn <= 3; turn += 1) engine.ingestTurn('s', makeRawTurn(turn))
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      const packed = engine.packLibrary('s')
+      expect(packed.weights).toContain('[库内回读权重: ')
+      expect(packed.weights).toContain('Turn 2 (被回读 2次)')
+      // The weights never enter the resident prefix.
+      expect(engine.renderCheckpoint('s')).not.toContain('库内回读权重')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: anchor and interrupted marker survive the budget (bug fixes)', () => {
+  it('a full-budget summary keeps its code-authored [回读: Turn N] anchor whole', async () => {
+    const { generateTurnSummary } = await import('../src/core/summarizer.js')
+    const turn = makeRawTurn(5, {
+      finalAssistantText: `<turn_index>${'z'.repeat(400)}</turn_index>`,
+      recalledTurnIds: [2, 7],
+    })
+    const result = generateTurnSummary(turn, 64)
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(64)
+    expect(result.text.startsWith('[回读: Turn 2, Turn 7]')).toBe(true)
+  })
+
+  it('the interrupted marker is kept whole even when the fallback body fills the budget', async () => {
+    const { extractFallbackSummary } = await import('../src/core/summarizer.js')
+    const turn = makeRawTurn(6, {
+      userText: 'investigate crash '.repeat(20),
+      finalAssistantText: 'found root cause '.repeat(20),
+      partial: true,
+    })
+    const summary = extractFallbackSummary(turn, 120)
+    expect(Array.from(summary).length).toBeLessThanOrEqual(120)
+    expect(summary).toContain('(turn was interrupted before it finished)')
+  })
+})

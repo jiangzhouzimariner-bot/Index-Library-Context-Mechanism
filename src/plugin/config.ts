@@ -1,0 +1,57 @@
+/**
+ * Plugin configuration schema: three minimal knobs plus the grounding switch.
+ *
+ * @module dsh-plugin-index-context/plugin/config
+ */
+import z from '@deepseek-ai/schemastery'
+import type { IndexMode } from '../core/types.js'
+
+/** User-facing plugin configuration (all fields optional; defaults come from the schema). */
+export interface Config {
+  /**
+   * `freeze` (default) keeps the prompt prefix byte-stable for KV Cache hits:
+   * the hot window fills to `2n - 1` turns, then freezes the oldest `n` in one
+   * shot. `rolling` slides the window every turn, which necessarily causes a big
+   * drop in prefix cache hit rate.
+   */
+  mode?: IndexMode
+  /**
+   * Verbatim hot-window size `n`. In `freeze` mode the window holds up to
+   * `2n - 1` turns and archives the oldest `n` at once when full.
+   */
+  hotWindowTurns?: number
+  /** Hard character limit for one immutable Tier-1 turn summary produced from `<turn_index>`. */
+  indexMaxChars?: number
+  /**
+   * Inject the strict anti-hallucination rule into the system prompt.
+   * Set to `false` to keep only the `<turn_index>` contract.
+   */
+  strictGrounding?: boolean
+}
+
+/** Schemastery schema (Cordis validates plugin config against this). */
+export const Config: z<Config> = z.object({
+  mode: z
+    .union([z.const('freeze'), z.const('rolling')])
+    .default('freeze')
+    .description('Window rhythm: "freeze" (default, KV-cache friendly: fill to 2n-1 turns then freeze the oldest n) or "rolling" (slide one turn at a time; this necessarily causes a big drop in KV cache hit rate).'),
+  hotWindowTurns: z
+    .number()
+    .min(1)
+    .step(1)
+    .default(4)
+    .description('Verbatim hot-window size n. In freeze mode the window holds up to 2n-1 turns and freezes the oldest n in one shot when full.'),
+  indexMaxChars: z
+    .number()
+    .min(16)
+    .step(1)
+    .default(200)
+    .description('Hard character limit for one immutable Tier-1 turn summary; longer <turn_index> text is truncated.'),
+  strictGrounding: z
+    .boolean()
+    .default(true)
+    .description('Inject the strict anti-hallucination rule (read the cold ledger instead of guessing). Set false to keep only the <turn_index> contract.'),
+})
+
+/** Constant DSH compatibility-layer threshold for tool output archiving (2 KiB). */
+export const TOOL_OUTPUT_MAX_BYTES = 2048

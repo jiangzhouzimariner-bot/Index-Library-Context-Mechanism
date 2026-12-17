@@ -1,0 +1,13 @@
+# dsh-plugin-index-context bundle patch.
+#
+# This layer replaces the stock destructive LLM compaction backend
+# (`@deepseek-ai/dsh-compaction-basic`) with the two-tier indexed context
+# engine from this package. The stock `/compact` command
+# (`@deepseek-ai/dsh-command-compact`) is backend-independent and keeps
+# working: it calls `ctx.compaction.compactNow()`, which this plugin provides.
+- id: compaction-basic
+  disabled: true
+
+- insert:
+    - id: index-context
+      name: dsh-plugin-index-context
