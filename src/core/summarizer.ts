@@ -79,6 +79,7 @@ export function extractFallbackSummary(turn: RawTurnRecord, maxChars: number): s
   if (topic.length > 0) parts.push(`Topic: ${topic}`)
   parts.push(toolPart)
   if (outcome.length > 0) parts.push(`Outcome: ${outcome}`)
+  if (turn.partial === true) parts.push('(turn was interrupted before it finished)')
   const composed = parts.join(' | ')
   return hardTruncateChars(composed, maxChars)
 }

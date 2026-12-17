@@ -134,6 +134,12 @@ export interface RawTurnRecord {
   readonly transcript: readonly RawTranscriptEntry[]
   readonly startedAt?: number
   readonly endedAt?: number
+  /**
+   * The turn never received a `turn/end` (provider overflow, cancellation, or
+   * crash). Its record was rebuilt from the log at archive time so nothing the
+   * model already saw is lost.
+   */
+  readonly partial?: true
 }
 
 /** Immutable public view of one turn's Tier-2 summary and its mechanical counters. */

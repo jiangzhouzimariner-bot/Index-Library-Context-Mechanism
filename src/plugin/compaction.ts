@@ -40,13 +40,75 @@ import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type { IndexContextEngine } from '../core/engine.js'
-import type { ArchiveReason, ResolvedIndexContextOptions } from '../core/types.js'
+import { collectTurns } from '../core/turn.js'
+import type { TurnEventInput } from '../core/turn.js'
+import type { ArchiveReason, RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
 
 /** Pressure threshold fraction of the routed context window. */
 const PRESSURE_THRESHOLD_RATIO = 0.8
 
 /** Fallback char threshold when no token meter / context window is available (~45k tokens). */
 const FALLBACK_CHAR_THRESHOLD = 180_000
+
+/**
+ * Project dsh `SessionEvent`s onto the pure reducer's normalized facts.
+ *
+ * The cold-ledger rebuild in `src/core` must not import dsh runtime types, so
+ * the adapter flattens each event into the few fields the reducer reads. Both
+ * live ingestion and archive-time rebuilds run through the same reducer, which
+ * is what makes a rebuilt record byte-identical to a live one.
+ *
+ * @param events - session log in append order.
+ * @returns normalized events, in the same order.
+ */
+export function normalizeSessionEvents(events: readonly SessionEvent[]): TurnEventInput[] {
+  const normalized: TurnEventInput[] = []
+  for (const event of events) {
+    switch (event.type) {
+      case 'turn/start':
+        normalized.push({ type: 'turn/start', turn: event.data.turn, time: event.time })
+        break
+      case 'turn/end':
+        normalized.push({ type: 'turn/end', turn: event.data.turn, time: event.time })
+        break
+      case 'user/message':
+        // A compaction checkpoint is a replacement of archived history, not user
+        // input: folding it into a turn record would make the next summary quote
+        // the checkpoint that replaced the previous one.
+        if (isCompactCheckpointSource(event.data.source)) break
+        normalized.push({ type: 'user/message', text: extractTextContent(event.data.content) })
+        break
+      case 'assistant/message':
+        normalized.push({
+          type: 'assistant/message',
+          turn: event.data.turn,
+          text: extractTextContent(event.data.message.content),
+        })
+        break
+      case 'tool/call':
+        normalized.push({
+          type: 'tool/call',
+          turn: event.data.turn,
+          callId: String(event.data.callId),
+          toolName: event.data.name,
+          text: event.data.arguments,
+        })
+        break
+      case 'tool/result':
+        normalized.push({
+          type: 'tool/result',
+          turn: event.data.turn,
+          callId: String(event.data.message.source.callId),
+          text: extractTextContent(event.data.message.content),
+          isError: event.data.message.isError === true,
+        })
+        break
+      default:
+        break
+    }
+  }
+  return normalized
+}
 
 /** Compute the owning turn of each event sequence by scanning turn boundaries. */
 export function computeTurnOfSeq(events: readonly SessionEvent[]): Map<number, number> {
@@ -77,6 +139,20 @@ export function findOpenTurn(events: readonly SessionEvent[]): number | null {
 export function heuristicMessageTokens(content: readonly ContentBlock[]): number {
   const text = extractTextContent(content)
   return Math.ceil(Array.from(text).length / 4) + 4
+}
+
+/**
+ * Whether a rebuilt turn recorded anything the model could have seen.
+ *
+ * A turn interrupted between `turn/start` and its first message occupies no
+ * context, so archiving it would only add an empty summary to the index.
+ * @param record - rebuilt turn record.
+ */
+function hasContent(record: RawTurnRecord): boolean {
+  return record.userText.length > 0
+    || record.assistantTexts.length > 0
+    || record.toolCalls.length > 0
+    || record.toolResults.length > 0
 }
 
 /** Session-isolated indexed-context compaction service (`ctx.compaction`). */
@@ -122,6 +198,41 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   /** Whether one session has an unprojected archive batch. */
   hasPending(sessionId: string): boolean {
     return (this.pendingArchived.get(sessionId)?.size ?? 0) > 0
+  }
+
+  /**
+   * Adopt every turn the session log contains but the engine never ingested.
+   *
+   * Compaction replaces a span of the model-visible surface with a checkpoint,
+   * so anything still sitting in that span must be in the cold ledger first —
+   * otherwise it is destroyed. Live ingestion only fires on `turn/end`, which
+   * means two kinds of turn can be missing:
+   *
+   * - a turn that ended normally before this plugin mounted (or before its
+   *   state was restored) — always safe to adopt;
+   * - a turn that never ended: interrupted by a provider overflow, a
+   *   cancellation, or a crash. `includeOpenTurn` decides whether it joins the
+   *   archive. A recovery pass wants it (the model already saw it and the turn
+   *   is being abandoned); a mid-flight pressure pass must not, because that
+   *   turn is still running and will keep appending.
+   *
+   * A turn that opened but recorded nothing is skipped: it occupies no context,
+   * so archiving it would only pollute the index with an empty summary.
+   *
+   * @param session - session about to be compacted.
+   * @param options.includeOpenTurn - also adopt a turn that never received `turn/end`.
+   * @returns the adopted turn ids, ascending.
+   */
+  adoptMissingTurns(session: Session, options: { readonly includeOpenTurn?: boolean } = {}): number[] {
+    const sessionId = String(session.id)
+    const records = collectTurns(sessionId, normalizeSessionEvents(session.snapshotEvents()))
+    const missing = records.filter(record => {
+      if (this.engine.hasRawTurn(sessionId, record.turnId)) return false
+      if (record.partial === true && !hasContent(record)) return false
+      return options.includeOpenTurn === true || record.partial !== true
+    })
+    if (missing.length === 0) return []
+    return this.engine.adoptTurns(sessionId, missing)
   }
 
   /** Use the singleton token meter when mounted. */
@@ -196,8 +307,10 @@ export class IndexContextCompactionEngine extends CompactionEngine {
 
   /**
    * Automatic compaction entry (pressure at step boundaries / provider overflow recovery).
-   * One-shot archives every hot turn (except the newest `overflowKeepTurns`, 0) and
-   * replaces the archived surface prefix with a durable checkpoint message.
+   * Every turn still present in the log — including one interrupted before its
+   * `turn/end` — is adopted into the cold ledger first, then the whole hot window
+   * except the newest `overflowKeepTurns` is archived and the archived surface
+   * prefix is replaced by a durable checkpoint message.
    */
   override async compactIfNeeded(
     agent: CompactionAgentContext,
@@ -208,8 +321,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const session = agent.session
     if (trigger === 'pressure' && !this.pressureExceeded(session)) return null
     const reason: ArchiveReason = trigger === 'context-overflow' ? 'overflow' : 'pressure'
-    const outcome = this.engine.overflow(String(session.id), reason, this.options.overflowKeepTurns)
-    if (outcome.archivedTurnIds.length > 0) this.markPending(String(session.id), outcome.archivedTurnIds)
+    const sessionId = String(session.id)
+    // Capture anything the live listeners missed before the surface span is
+    // replaced. A provider overflow means the open turn is being abandoned, so
+    // it must be archived too; a pressure pass runs while that turn is still
+    // appending, so it stays in the hot window.
+    const adopted = this.adoptMissingTurns(session, { includeOpenTurn: trigger === 'context-overflow' })
+    if (adopted.length > 0) this.markPending(sessionId, adopted)
+    const outcome = this.engine.overflow(sessionId, reason, this.options.overflowKeepTurns)
+    if (outcome.archivedTurnIds.length > 0) this.markPending(sessionId, outcome.archivedTurnIds)
     return this.flushPending(session, signal)
   }
 
@@ -229,8 +349,13 @@ export class IndexContextCompactionEngine extends CompactionEngine {
         try {
           operationSignal.throwIfAborted()
           const session = agent.session
-          const outcome = this.engine.overflow(String(session.id), 'manual', this.options.overflowKeepTurns)
-          if (outcome.archivedTurnIds.length > 0) this.markPending(String(session.id), outcome.archivedTurnIds)
+          const sessionId = String(session.id)
+          // `/compact` must fold everything the model currently sees, including an
+          // interrupted turn that never reached the live ingestion path.
+          const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
+          if (adopted.length > 0) this.markPending(sessionId, adopted)
+          const outcome = this.engine.overflow(sessionId, 'manual', this.options.overflowKeepTurns)
+          if (outcome.archivedTurnIds.length > 0) this.markPending(sessionId, outcome.archivedTurnIds)
           const result = this.flushPending(session, operationSignal, sourceCommandId)
           if (result !== null) await this.ctx.sessions.flush(session)
           return result

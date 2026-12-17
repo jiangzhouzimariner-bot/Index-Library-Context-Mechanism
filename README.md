@@ -70,7 +70,8 @@ KV cache wants.
                           ┌───────────────────────────────────────────────┐
    every finished turn ──▶│  Cold ledger (append-only, zero loss)         │
    (turn/end)             │  raw user / assistant / tool-call / tool-result│
-                          └───────────────┬───────────────────────────────┘
+   every interrupted  ───▶│  (adopted from the log before any replacement) │
+   turn still injected    └───────────────┬───────────────────────────────┘
                                           │ deterministic summary from the
                                           │ model-authored <turn_index> block
                                           ▼
@@ -99,7 +100,9 @@ KV cache wants.
 ### The rules it refuses to break
 
 - **Zero loss.** Archiving never deletes anything. The raw turn record, every tool call, every tool
-  result, and every archived tool output stay readable forever.
+  result, and every archived tool output stay readable forever. This holds for turns that never
+  finished: before any surface span is replaced, every turn still present in the log is adopted into
+  the cold ledger, so an interrupted turn is indexed rather than overwritten.
 - **Frozen summaries are frozen.** A turn's summary is generated once, at ingest, and is never
   rewritten — not on re-archive, not on decay, not on read-back. This is what keeps the prefix
   byte-stable.
@@ -127,10 +130,26 @@ KV cache wants.
 When the context pressure crosses 80 % of the window, or the provider reports
 `CONTEXT_WINDOW_EXCEEDED`, or the user runs `/compact`:
 
+0. **everything currently in the context is indexed first.** The archive pass
+   rebuilds every turn the log holds but the engine never ingested, so an
+   interrupted turn (provider overflow, cancellation, crash) — which never
+   emitted `turn/end` and therefore never reached live ingestion — is recovered
+   verbatim instead of being overwritten by the checkpoint. A turn that opened
+   but recorded nothing is skipped: it occupies no context;
 1. every hot turn except the newest `overflowKeepTurns` (default `0`) is archived **in one shot**;
 2. the archived surface prefix is replaced by a single new checkpoint;
 3. the Tier-1 directory and Tier-2 summaries are refreshed;
 4. on provider overflow the agent is told to **retry**.
+
+Two refinements matter in practice:
+
+- a **mid-flight pressure pass** (step boundary, 80 %) does *not* archive the
+  turn that is still running — that turn keeps appending and stays verbatim;
+  only a **provider overflow** or an explicit `/compact` abandons it into the
+  index;
+- a recovered turn is flagged `partial`, and its fallback summary says
+  `(turn was interrupted before it finished)`, so the model never reads a
+  half-finished turn as a completed outcome.
 
 ---
 
@@ -290,7 +309,7 @@ The suite covers the invariants that matter:
 | --- | --- |
 | `tests/kv-cache.test.ts` | a frozen checkpoint's prefix is **byte-identical** across later batches |
 | `tests/weights.test.ts` | read-back raises weight (capped), idle turns decay it to 0 |
-| `tests/overflow.test.ts` | one-shot archive on overflow/`/compact`, repeated triggers, zero loss, `overflowKeepTurns` |
+| `tests/overflow.test.ts` | one-shot archive on overflow/`/compact`, repeated triggers, zero loss, `overflowKeepTurns`, interrupted/missed turns indexed before replacement |
 | `tests/transient.test.ts` | read-back results fold on the next turn; tool outputs over the threshold go to disk |
 | `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence, config schema |
 | `tests/engine.test.ts` | ledger immutability, batch selection, directory grouping, options validation |

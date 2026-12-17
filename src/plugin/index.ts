@@ -7,10 +7,13 @@
  * - `ctx.systemPrompt` (strict grounding + `<turn_index>` contract)
  * - `ctx.tools` (`open_library`, `get_turn_raw`, `read_archived_output`)
  * - `tools/post-execute` waterfall (oversized tool output truncation to disk)
- * - `session/event` listeners (lossless turn ingestion)
+ * - `session/event` listeners (lossless turn ingestion; a compaction checkpoint is
+ *   never ingested as user input)
  * - `agent/pre-step` (transient read folding, pending checkpoint projection,
  *   automatic pressure compaction)
- * - `agent/request-error` (context-overflow recovery)
+ * - `agent/request-error` (context-overflow recovery: every turn still injected
+ *   is adopted into the cold ledger before the surface span is replaced, so an
+ *   interrupted turn that never emitted `turn/end` is indexed rather than lost)
  * - `sessions.registerMessageProjection` (`<turn_index>` tag stripping in projection)
  *
  * Every registration goes through Cordis effects or disposers so unloading the
@@ -23,6 +26,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
+import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
@@ -249,6 +253,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       case 'user/message': {
         const builder = tracker.builder
         if (builder === undefined) break
+        // Compaction checkpoints are surface replacements of archived history, not
+        // user input; recording one would make the next turn's summary quote the
+        // checkpoint that replaced the previous one.
+        if (isCompactCheckpointSource(event.data.source)) break
         const text = extractTextContent(event.data.content)
         if (text.length === 0) break
         builder.userText = builder.userText === undefined || builder.userText.length === 0

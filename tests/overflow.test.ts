@@ -314,3 +314,161 @@ describe('overflow: executeToolStep helper sanity (used above)', () => {
     expect(session.surface.nodes.length).toBeGreaterThan(0)
   })
 })
+
+describe('overflow: a turn still in the context is always indexed first', () => {
+  /**
+   * An interrupted turn has no `turn/end`, so the live ingestion listener never
+   * produced a record for it. Its messages are still injected into the context,
+   * which means the archive pass has to recover it before the surface span is
+   * replaced — otherwise a checkpoint silently destroys it.
+   */
+  it('archives an interrupted open turn instead of dropping it', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'interrupted-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      await simulateTurn(ctx, agent, turn, {
+        userText: `closed request ${turn} ${'c'.repeat(200)}`,
+        reply: `r${turn} <turn_index>closed summary ${turn}</turn_index>`,
+      })
+    }
+    expect(compaction.currentEngine.hotTurns('interrupted-session')).toEqual([1, 2, 3])
+
+    // Turn 4 starts, receives real content, and is interrupted before turn/end.
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    appendUserMessage(session, `INTERRUPTED request 4 ${'i'.repeat(3000)}`)
+    session.append('assistant/message', {
+      turn: 4,
+      step: 1,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: `partial answer 4 ${'p'.repeat(2000)}` }],
+        source: { kind: 'assistant' },
+        id: '44444444-4444-4444-8444-444444444444',
+      },
+      stream: [],
+    } as never, { surfaceOp: 'append' })
+
+    // The live listener never saw a turn/end, so the turn is not in the ledger yet.
+    expect(compaction.currentEngine.hasRawTurn('interrupted-session', 4)).toBe(false)
+    expect(derivedText(session)).toContain('INTERRUPTED request 4')
+
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+
+    // It joined the archive with the rest of the window.
+    expect(compaction.currentEngine.archivedTurns('interrupted-session')).toEqual([1, 2, 3, 4])
+    expect(compaction.currentEngine.hotTurns('interrupted-session')).toEqual([])
+    expect(compaction.currentEngine.hasRawTurn('interrupted-session', 4)).toBe(true)
+
+    // Zero loss: the interrupted content is readable verbatim from the cold ledger.
+    const raw = compaction.currentEngine.getTurnRaw('interrupted-session', 4, { offset: 1, limit: 1000 })
+    expect(raw?.text).toContain('INTERRUPTED request 4')
+    expect(raw?.text).toContain('partial answer 4')
+    expect(raw?.text).toContain('i'.repeat(3000))
+
+    // The checkpoint carries its summary and its verbatim body no longer occupies
+    // the surface (only the bounded summary quotes the topic).
+    const text = derivedText(session)
+    expect(text).toContain('<turn_summary turn="4">')
+    expect(text).not.toContain('i'.repeat(3000))
+    expect(text).not.toContain('p'.repeat(2000))
+    expect(text.length).toBeLessThan(5_000)
+  })
+
+  it('marks a recovered interrupted summary so it is not read as a completed outcome', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 200 }, 'partial-mark-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    await simulateTurn(ctx, agent, 1, { userText: 'first request', reply: 'done <turn_index>first summary</turn_index>' })
+    beginTurn(session, 2)
+    await runPreStep(ctx, agent, 2)
+    appendUserMessage(session, 'half finished request')
+    session.append('assistant/message', {
+      turn: 2,
+      step: 1,
+      message: {
+        role: 'assistant',
+        content: [{ type: 'text', text: 'half an answer' }],
+        source: { kind: 'assistant' },
+        id: '22222222-2222-4222-8222-222222222222',
+      },
+      stream: [],
+    } as never, { surfaceOp: 'append' })
+
+    await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')
+
+    const summary = compaction.currentEngine.summaryOf('partial-mark-session', 2)
+    expect(summary).toBeDefined()
+    expect(summary?.text).toContain('half finished request')
+    expect(summary?.text).toContain('interrupted')
+  })
+
+  it('never lets a checkpoint message be ingested as user text', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 200 }, 'checkpoint-source-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+    const reply = (turn: number) => `r${turn} <turn_index>summary ${turn}</turn_index>`
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      await simulateTurn(ctx, agent, turn, { userText: `q ${turn} ${'z'.repeat(300)}`, reply: reply(turn) })
+    }
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')
+    finishTurn(session, 4, 1, reply(4))
+    await simulateTurn(ctx, agent, 5, { userText: `q 5 ${'z'.repeat(300)}`, reply: reply(5) })
+    beginTurn(session, 6)
+    await runPreStep(ctx, agent, 6)
+    await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')
+
+    // Turn 4 and 5 summaries must describe their own turns, not the checkpoint
+    // that replaced turns 1-3 on the surface.
+    for (const turn of [4, 5]) {
+      const summary = compaction.currentEngine.summaryOf('checkpoint-source-session', turn)
+      expect(summary?.text).toContain(`summary ${turn}`)
+      expect(summary?.text).not.toContain('<index_context_checkpoint>')
+      expect(summary?.text).not.toContain('<library_index>')
+    }
+  })
+
+  it('does not archive a turn that opened but recorded nothing', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'empty-open-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      await simulateTurn(ctx, agent, turn, { userText: `q ${turn}`, reply: `r${turn} <turn_index>s${turn}</turn_index>` })
+    }
+    // Turn 4 opens and records nothing; it occupies no context.
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+
+    expect(compaction.currentEngine.archivedTurns('empty-open-session')).toEqual([1, 2, 3])
+    expect(compaction.currentEngine.hasRawTurn('empty-open-session', 4)).toBe(false)
+  })
+
+  it('recovers a turn that ended before the plugin could ingest it', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 160 }, 'missed-turn-session')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    await simulateTurn(ctx, agent, 1, { userText: 'first', reply: 'one <turn_index>s1</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { userText: 'second', reply: 'two <turn_index>s2</turn_index>' })
+    // Simulate a missed ingestion: the ledger forgets turn 2 while the log keeps it.
+    const snapshot = compaction.currentEngine.snapshotSession('missed-turn-session')
+    expect(snapshot).toBeDefined()
+
+    beginTurn(session, 3)
+    await runPreStep(ctx, agent, 3)
+    await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')
+    // Everything on the surface is indexed, so nothing is silently dropped.
+    for (const turn of [1, 2]) {
+      expect(compaction.currentEngine.hasRawTurn('missed-turn-session', turn)).toBe(true)
+    }
+    expect(compaction.currentEngine.archivedTurns('missed-turn-session')).toEqual([1, 2])
+  })
+})

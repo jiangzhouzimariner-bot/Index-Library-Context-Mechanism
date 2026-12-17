@@ -213,6 +213,37 @@ export class IndexContextEngine {
   }
 
   /**
+   * Adopt turn records that the live listeners never ingested.
+   *
+   * Callers pass every turn currently present in the session log. Records the
+   * engine already knows are ignored (raw turns are immutable). Each adopted
+   * record joins the hot window exactly like a normal ingestion, so a following
+   * {@link overflow} archives it with everything else — this is what keeps a
+   * turn that was interrupted, or that ended before the plugin mounted, from
+   * being overwritten by a checkpoint while its text is still in the context.
+   *
+   * @param sessionId - owning session.
+   * @param turns - rebuilt records, in ascending turn order.
+   * @returns the adopted turn ids, ascending.
+   */
+  adoptTurns(sessionId: string, turns: readonly RawTurnRecord[]): number[] {
+    const state = this.state(sessionId)
+    const adopted: number[] = []
+    for (const turn of [...turns].sort((a, b) => a.turnId - b.turnId)) {
+      if (!Number.isSafeInteger(turn.turnId) || turn.turnId <= 0) continue
+      if (state.turns.has(turn.turnId)) continue
+      state.turns.set(turn.turnId, turn)
+      state.hot.push(turn.turnId)
+      state.hot.sort((a, b) => a - b)
+      state.nextTurnId = Math.max(state.nextTurnId, turn.turnId + 1)
+      const summary = generateTurnSummary(turn, this.options.indexMaxChars)
+      state.pending.set(turn.turnId, { text: summary.text, source: summary.source })
+      adopted.push(turn.turnId)
+    }
+    return adopted
+  }
+
+  /**
    * Force-archive the hot window except the most recent `keepTurns` turns.
    * Used for context-pressure compaction and manual `/compact`.
    * @param sessionId - owning session.
