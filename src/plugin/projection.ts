@@ -1,0 +1,106 @@
+/**
+ * The plugin-owned `@messageProjection` definition that hides the
+ * `<turn_index>...</turn_index>` output contract block from historical
+ * assistant messages in the model-visible projection.
+ *
+ * The append-only raw session log is never modified: the projection returns a
+ * changed immutable copy of the message (same identity) keyed by its original
+ * event sequence, exactly like dsh's own `image/offload` projection.
+ *
+ * @module dsh-plugin-index-context/plugin/projection
+ */
+import { freezeMessage } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
+import type { SessionEvent, SessionMessageProjection, SessionSeq } from '@deepseek-ai/dsh-session'
+import { stripTurnIndexTags } from '../core/summarizer.js'
+
+/** Plugin record type that requests tag stripping for listed assistant message seqs. */
+export const STRIP_RECORD_TYPE = 'plugin:index-context/strip' as const
+
+/** Payload stored in one `plugin:index-context/strip` record. */
+export interface StripRecordData {
+  /** Event sequences of assistant messages whose `<turn_index>` tags should be hidden. */
+  readonly seqs: readonly number[]
+}
+
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    'plugin:index-context/strip': StripRecordData
+  }
+}
+
+/** Extract the message of a message-producing event, when it has one. */
+function messageOf(event: SessionEvent | undefined): Message | undefined {
+  if (event === undefined) return undefined
+  switch (event.type) {
+    case 'user/message':
+      return event.data
+    case 'system/message':
+    case 'developer/message':
+    case 'assistant/message':
+      return event.data.message
+    case 'tool/result':
+      return event.data.message
+    default:
+      return undefined
+  }
+}
+
+/** Return new content with `<turn_index>` blocks removed from text blocks, or undefined when unchanged. */
+export function stripMessageContent(content: readonly ContentBlock[]): ContentBlock[] | undefined {
+  let changed = false
+  const next: ContentBlock[] = []
+  for (const block of content) {
+    if (block.type !== 'text') {
+      next.push(block)
+      continue
+    }
+    if (!/<turn_index>[\s\S]*?<\/turn_index>/i.test(block.text)) {
+      next.push(block)
+      continue
+    }
+    const cleaned = stripTurnIndexTags(block.text)
+    changed = true
+    if (cleaned.length > 0) next.push({ type: 'text', text: cleaned })
+  }
+  return changed ? next : undefined
+}
+
+/** Whether the text content of a message contains a `<turn_index>` block. */
+export function messageHasTurnIndex(message: Pick<Message, 'content'>): boolean {
+  for (const block of message.content) {
+    if (block.type !== 'text') continue
+    if (/<turn_index>[\s\S]*?<\/turn_index>/i.test(block.text)) return true
+  }
+  return false
+}
+
+/**
+ * Build the pure message-projection definition for `plugin:index-context/strip`.
+ * It preserves every message identity and only replaces text content copies.
+ */
+export function createStripTurnIndexProjection(): SessionMessageProjection {
+  return {
+    // The record type is an ignorable plugin record; the runtime matches by string.
+    type: STRIP_RECORD_TYPE as unknown as SessionMessageProjection['type'],
+    project(event, context) {
+      const raw = event.data as unknown
+      const rawSeqs = Array.isArray((raw as { seqs?: unknown } | undefined)?.seqs)
+        ? (raw as { seqs: unknown[] }).seqs
+        : []
+      const updates = new Map<SessionSeq, Message>()
+      for (const value of rawSeqs) {
+        if (typeof value !== 'number' || !Number.isSafeInteger(value)) continue
+        const key = value as SessionSeq
+        if (updates.has(key)) continue
+        const existing = context.messages.get(key)
+          ?? messageOf(context.events.find(item => item.seq === key))
+        if (existing === undefined) continue
+        const content = stripMessageContent(existing.content)
+        if (content === undefined) continue
+        updates.set(key, freezeMessage({ ...existing, content }))
+      }
+      return updates
+    },
+  }
+}
