@@ -120,7 +120,7 @@
 1. **加权压库。** 当前所有散落的一级摘要（若存在旧二级库则**同级合并**），结合磁盘 `recall_count`
    权重，全部压成**一个**二级库。
 2. **原文转索引。** 撞线时仍在上下文中的全部热窗口轮次冻结为一级摘要，折叠进该库。
-3. **替换。** 已归档的表面前缀被替换为一个新 checkpoint，携带合并后的库区；旧 checkpoint 节点永不重写。
+3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 被折叠的轮次节点）被替换为**一个**合并后的 checkpoint，只携带合并后的库区。常规 freeze 批次仍然永不重写旧 checkpoint —— 只有撞线才会把过期节点折叠掉，因此 `open_library` 不会遇到已被合并掉的库 id。
 4. **重试。** 因 provider 溢出触发时，让代理重试。
 5. **终极兜底。** 若清场后单个未结束轮次自身仍超限，把它的进度归档为带 `interrupted` 标记的摘要，
    腾空窗口后继续推进。
@@ -216,7 +216,7 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |
 | `open_library` | `library_id`（必填） | 展开指定 Tier-2 库内的全部 Tier-1 单轮摘要，按回读次数从高到低排序 |
-| `get_turn_raw` | `turn_id`（必填） | 读取某一轮的冷账本原始记录；并累加该轮磁盘上的 `recall_count` |
+| `get_turn_raw` | `turn_id`（必填）、`offset?`（上一页打印的续读行号） | 读取某一轮的冷账本原始记录；并累加该轮磁盘上的 `recall_count` |
 | `read_archived_output` | `archive_id`（必填），可选 `offset` / `limit` / `keyword` | **DSH 兼容保护层** —— 分页读取已落盘的巨型工具输出 |
 
 两个常驻工具严格对齐 v1.0.0 极简 Schema：只有一个必填 id。分页是内部安全上限，不是模型可调参数。

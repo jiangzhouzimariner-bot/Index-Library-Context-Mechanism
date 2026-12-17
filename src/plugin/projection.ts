@@ -23,9 +23,25 @@ export interface StripRecordData {
   readonly seqs: readonly number[]
 }
 
+/** Plugin record type that records the mechanical recall weights a pack used. */
+export const PACK_RECORD_TYPE = 'plugin:index-context/pack' as const
+
+/** Payload stored in one `plugin:index-context/pack` record. */
+export interface PackRecordData {
+  /** Library id produced by the pack. */
+  readonly libraryId: string
+  /** Turn ids folded into the library, ascending. */
+  readonly turnIds: readonly number[]
+  /** Total recall count of the folded turns. */
+  readonly recallCount: number
+  /** The `[库内回读权重: …]` line the pack carried, empty when nothing was recalled. */
+  readonly weights: string
+}
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     'plugin:index-context/strip': StripRecordData
+    'plugin:index-context/pack': PackRecordData
   }
 }
 

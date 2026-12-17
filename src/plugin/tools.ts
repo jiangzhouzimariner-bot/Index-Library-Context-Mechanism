@@ -3,8 +3,9 @@
  *
  * - `open_library({ library_id })`: expand one Tier-2 library into its Tier-1
  *   turn summaries, ranked by recall count (read-side only).
- * - `get_turn_raw({ turn_id })`: read the lossless cold-ledger raw record of one
- *   turn; the read bumps the disk-side `recall_count` of that turn.
+ * - `get_turn_raw({ turn_id, offset? })`: read the lossless cold-ledger raw
+ *   record of one turn; the read bumps the disk-side `recall_count` of that
+ *   turn. `offset` continues from the line printed as the next page.
  * - `read_archived_output({ archive_id })`: DSH compatibility layer — page
  *   through an oversized tool output that was truncated to disk. Native
  *   harnesses truncate their own tool output; this exists for the DSH host.
@@ -12,8 +13,8 @@
  * All three are transient read-backs: their results are folded to compact
  * placeholders on the next turn by the plugin's `SurfaceOp` pass.
  *
- * The two resident tools keep the minimal v1.0.0 schema: a single required id.
- * Paging is an internal safety limit, not a model-facing knob.
+ * The two resident tools keep the minimal v1.0.0 schema: one required id; the
+ * line limit stays an internal safety bound, never a model-facing knob.
  *
  * @module dsh-plugin-index-context/plugin/tools
  */
@@ -86,6 +87,7 @@ export function createIndexContextTools(engine: IndexContextEngine): ToolDefinit
     description: '按轮次 ID 读取底层无损保存的完整历史对话原文与工具调用记录。重要规则：当索引摘要信息不足，或遇到任何不确定的具体实现细节、原话、报错日志与参数时，必须优先调用本工具核对原文证据，严禁猜测或编造。读取内容仅在当前轮次有效。',
     parameters: {
       turn_id: { type: 'integer', required: true, description: 'The 1-based turn number shown in a <turn_summary turn="N"> tag or a library listing.' },
+      offset: { type: 'integer', description: 'Optional 1-based line to continue from, printed by a previous call as "next starts at line N". Omit to read from line 1.' },
     },
     output: {
       schema: {
@@ -106,16 +108,17 @@ export function createIndexContextTools(engine: IndexContextEngine): ToolDefinit
     isConcurrencySafe: () => true,
     async execute(args, exec) {
       const sessionId = sessionIdOf(exec)
-      // Paging is an internal safety limit: the first page by default, and a
-      // turn longer than one read reports where the continuation starts.
+      // Line paging: `offset` continues where the previous page stopped
+      // (`next_offset`), so a long turn is read page by page without looping.
+      const offset = clampInt(args.offset, 1, 1, Number.MAX_SAFE_INTEGER)
       const limit = clampInt(undefined, DEFAULT_READ_LINES, 1, MAX_READ_LINES)
-      const page = engine.getTurnRaw(sessionId, args.turn_id, { offset: 1, limit })
+      const page = engine.getTurnRaw(sessionId, args.turn_id, { offset, limit })
       if (page === undefined) {
         return {
           found: false,
           turn_id: args.turn_id,
           text: `Turn ${args.turn_id} does not exist in this session's cold ledger. Turns still in the active hot window are already verbatim in your context.`,
-          offset: 1,
+          offset,
           returned_lines: 0,
           total_lines: 0,
           next_offset: null,
@@ -124,7 +127,7 @@ export function createIndexContextTools(engine: IndexContextEngine): ToolDefinit
       const header = `[turn ${page.turnId} raw | lines ${page.offset}-${page.offset + Math.max(0, page.returnedLines - 1)} of ${page.totalLines}]`
       const footer = page.nextOffset === null
         ? 'End of turn.'
-        : `More raw lines exist: call get_turn_raw again with turn_id=${page.turnId}; the next page starts at line ${page.nextOffset}.`
+        : `More raw lines exist: call get_turn_raw with turn_id=${page.turnId} and offset=${page.nextOffset}.`
       return {
         found: true,
         turn_id: page.turnId,

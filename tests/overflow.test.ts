@@ -141,15 +141,23 @@ describe('overflow: request-error collision packs everything into one library', 
     expect(libraries[0]?.libraryId).toBe('lib_1-6')
     expect(libraries[0]?.turnIds).toEqual([1, 2, 3, 4, 5, 6])
 
-    // The first checkpoint node was not rewritten; a second node carries the merged library.
+    // The collision replaces the whole archived prefix with ONE merged
+    // checkpoint: the stale lib_1-4 node is folded away, so the surface holds
+    // exactly one checkpoint node carrying the merged lib_1-6.
     const nodes = [...session.surface.nodes]
-    expect(nodes[0]).toBe(surfaceAfterFirst[0])
-    const secondNode = session.eventAt(nodes[1] as never)
-    expect(secondNode?.type).toBe('user/message')
-    const secondText = secondNode?.type === 'user/message'
-      ? secondNode.data.content.map(block => block.type === 'text' ? block.text : '').join('')
+    const checkpointNode = nodes
+      .map(seq => session.eventAt(seq))
+      .find(event => event?.type === 'user/message')
+    expect(checkpointNode?.type).toBe('user/message')
+    const mergedText = checkpointNode?.type === 'user/message'
+      ? checkpointNode.data.content.map(block => block.type === 'text' ? block.text : '').join('')
       : ''
-    expect(secondText).toContain('lib_1-6 · turns 1-6 ·')
+    expect(mergedText).toContain('lib_1-6 · turns 1-6 ·')
+    expect(mergedText).not.toContain('lib_1-4')
+    const checkpointNodes = nodes
+      .map(seq => session.eventAt(seq))
+      .filter(event => event?.type === 'user/message' && String((event.data.source as { kind?: string }).kind) === 'compact-checkpoint')
+    expect(checkpointNodes).toHaveLength(1)
 
     // Zero-loss across both triggers: all six raw turns are still in the cold ledger.
     for (let turn = 1; turn <= 6; turn += 1) {
@@ -533,12 +541,97 @@ describe('overflow: a folded Tier-1 summary never reappears as a standalone tag'
         ? event.data.content.map(block => block.type === 'text' ? block.text : '').join('')
         : '')
       .filter(text => text.includes('<index_context_checkpoint>'))
-    expect(checkpointTexts).toHaveLength(2)
-    // The second node is the merged library only; turns 5 and 6 are folded into
-    // it and must not also appear as standalone <turn_summary> tags.
-    expect(checkpointTexts[1]).toContain('lib_1-6 · turns 1-6 ·')
-    expect(checkpointTexts[1]).not.toContain('<turn_summary')
-    // The first node is untouched.
-    expect(checkpointTexts[0]).toContain('lib_1-4 · turns 1-4 ·')
+    // The second collision folds the stale checkpoint away: the surface holds
+    // exactly ONE merged checkpoint carrying lib_1-6 and no stale lib_1-4.
+    expect(checkpointTexts).toHaveLength(1)
+    expect(checkpointTexts[0]).toContain('lib_1-6 · turns 1-6 ·')
+    expect(checkpointTexts[0]).not.toContain('<turn_summary')
+    expect(checkpointTexts[0]).not.toContain('lib_1-4')
+  })
+})
+
+describe('overflow: collision replaces stale checkpoint nodes and works without pending', () => {
+  it('a collision folds every earlier checkpoint node into ONE merged checkpoint', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 2, indexMaxChars: 120 }, 'merge-nodes')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+    const reply = (t: number) => `done ${t} <turn_index>summary ${t}</turn_index>`
+
+    // n=2 -> capacity 3: turn 3 freezes 1-2 (C1), turn 5 freezes 3-4 (C2).
+    for (let turn = 1; turn <= 5; turn += 1) {
+      beginTurn(session, turn)
+      await runPreStep(ctx, agent, turn)
+      finishTurn(session, turn, 1, reply(turn))
+    }
+    // Turn 6 pre-step projects the second freeze batch (C2).
+    beginTurn(session, 6)
+    await runPreStep(ctx, agent, 6)
+    const checkpointNodesBefore = [...session.surface.nodes]
+      .map(seq => session.eventAt(seq))
+      .filter(event => event?.type === 'user/message')
+    expect(checkpointNodesBefore.length).toBe(2)
+
+    // Collision on turn 6: every summary is packed into lib_1-5; old nodes are folded away.
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+
+    const nodes = [...session.surface.nodes]
+    const checkpoints = nodes
+      .map(seq => session.eventAt(seq))
+      .filter(event => event?.type === 'user/message')
+    expect(checkpoints).toHaveLength(1)
+    const text = checkpoints[0]?.type === 'user/message'
+      ? checkpoints[0].data.content.map(block => block.type === 'text' ? block.text : '').join('')
+      : ''
+    expect(text).toContain('lib_1-5 · turns 1-5 ·')
+    expect(text).not.toContain('<turn_summary')
+    // The stale library is gone: open_library on it explains the known library.
+    const stale = compaction.currentEngine.openLibrary('merge-nodes', { libraryId: 'lib_1-4' })
+    expect(stale.libraryId).toBeUndefined()
+    expect(stale.text).toContain('Unknown library_id')
+    expect(stale.text).toContain('lib_1-5')
+  })
+
+  it('/compact works when the surface is already a single merged checkpoint (no hot turns, no pending)', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'compact-idle')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    for (let turn = 1; turn <= 3; turn += 1) {
+      await simulateTurn(ctx, agent, turn, { userText: `q ${turn}`, reply: `r${turn} <turn_index>s${turn}</turn_index>` })
+    }
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
+    // Now everything is folded into lib_1-3 and one checkpoint node.
+    expect(compaction.currentEngine.libraries('compact-idle').map(item => item.libraryId)).toEqual(['lib_1-3'])
+    const surfaceBefore = [...session.surface.nodes]
+
+    // `/compact` with nothing hot or pending is a no-op (already one merged node).
+    const idle = await compaction.compactNow(agent as never, new AbortController().signal)
+    expect(idle).toBeNull()
+    expect([...session.surface.nodes]).toEqual(surfaceBefore)
+  })
+
+  it('/compact repacks when only a stale single non-merged node remains', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'compact-repack')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    // freeze a batch, producing a Tier-1 summary node, then `/compact` with no new turns.
+    for (let turn = 1; turn <= 2; turn += 1) {
+      await simulateTurn(ctx, agent, turn, { userText: `q ${turn}`, reply: `r${turn} <turn_index>s${turn}</turn_index>` })
+    }
+    compaction.currentEngine.overflow('compact-repack', 'manual', 0)
+    compaction.markPending('compact-repack', [1, 2])
+    compaction.flushPending(session)
+    expect(session.deriveMessages().some(m => m.role === 'user')).toBe(true)
+
+    // `/compact` now packs the summaries into a library even though nothing is hot.
+    const result = await compaction.compactNow(agent as never, new AbortController().signal)
+    expect(result).not.toBeNull()
+    expect(compaction.currentEngine.libraries('compact-repack').map(item => item.libraryId)).toEqual(['lib_1-2'])
+    const text = derivedText(session)
+    expect(text).toContain('lib_1-2 · turns 1-2 ·')
+    expect(text).not.toContain('<turn_summary')
   })
 })

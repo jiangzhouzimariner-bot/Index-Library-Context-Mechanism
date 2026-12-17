@@ -39,11 +39,13 @@ import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage } from '@deepseek-ai/ds
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import type { IndexContextEngine } from '../core/engine.js'
 import { collectTurns } from '../core/turn.js'
 import type { TurnEventInput } from '../core/turn.js'
-import type { RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
+import type { LibraryRecord, RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
+import { PACK_RECORD_TYPE } from './projection.js'
 
 /**
  * Project dsh `SessionEvent`s onto the pure reducer's normalized facts.
@@ -300,9 +302,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
     if (adopted.length > 0) this.markPending(sessionId, adopted)
     const packed = this.engine.packLibrary(sessionId)
-    for (const turnId of packed.archivedTurnIds) this.pendingArchived.get(sessionId)?.add(turnId)
     this.markPending(sessionId, packed.archivedTurnIds)
-    return this.flushPending(session, signal)
+    return this.collisionFlush(session, packed, { signal })
   }
 
   /**
@@ -328,7 +329,10 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           if (adopted.length > 0) this.markPending(sessionId, adopted)
           const packed = this.engine.packLibrary(sessionId)
           this.markPending(sessionId, packed.archivedTurnIds)
-          const result = this.flushPending(session, operationSignal, sourceCommandId)
+          const result = this.collisionFlush(session, packed, {
+            signal: operationSignal,
+            ...sourceCommandId === undefined ? {} : { sourceCommandId },
+          })
           if (result !== null) await this.ctx.sessions.flush(session)
           return result
         } catch (error: unknown) {
@@ -397,6 +401,112 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const shadowedSeqs = nodes.slice(startIdx, endIdx + 1)
     const checkpointText = this.engine.renderCheckpoint(sessionId)
     return this.commitCheckpoint(session, shadowedSeqs, checkpointText, { owner, signal })
+  }
+
+  /**
+   * Collision flush: replace the whole archived prefix — every earlier
+   * checkpoint node plus every folded turn node — with ONE merged checkpoint.
+   *
+   * A regular freeze batch only appends a new node and never rewrites an
+   * earlier checkpoint (byte-stable prefix). A collision is different: the
+   * pack has merged every Tier-1 summary into one library, so the old
+   * library blocks and the old checkpoint nodes describe libraries that no
+   * longer exist (`open_library("lib_1-4")` would fail after `lib_1-4` merged
+   * into `lib_1-6`). They are folded into the new single checkpoint here.
+   *
+   * Works even when nothing is pending: `/compact` on an already-packed
+   * session still replaces a stale multi-node prefix with one checkpoint.
+   */
+  collisionFlush(
+    session: Session,
+    packed: { readonly packedLibraries: readonly LibraryRecord[]; readonly weights?: string },
+    options: { readonly signal?: AbortSignal; readonly sourceCommandId?: CommandId } = {},
+  ): CompactionResult | null {
+    options.signal?.throwIfAborted()
+    const sessionId = String(session.id)
+    const events = session.snapshotEvents()
+    const nodes = [...session.surface.nodes]
+    if (nodes.length === 0) return null
+    // Folded turn ids across every library in the merged archive.
+    const libraries = this.engine.libraries(sessionId)
+    const folded = new Set<number>()
+    for (const library of libraries) for (const turnId of library.turnIds) folded.add(turnId)
+    void packed
+    const turnOfSeq = computeTurnOfSeq(events)
+    const isCheckpoint = (seq: SessionSeq): boolean => {
+      const event = session.eventAt(seq)
+      return event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)
+    }
+    const belongsToFolded = (seq: SessionSeq): boolean => {
+      const turn = turnOfSeq.get(seq)
+      return turn !== undefined && folded.has(turn)
+    }
+    let startIdx = 0
+    const headEvent = session.eventAt(nodes[0] as SessionSeq)
+    if (headEvent?.type === 'system/message') startIdx = 1
+    // Find the contiguous archived prefix: old checkpoints + folded turn nodes.
+    // Stop at the first node that belongs to a still-hot or open turn.
+    let first = -1
+    let endIdx = -1
+    for (let index = startIdx; index < nodes.length; index += 1) {
+      const seq = nodes[index] as SessionSeq
+      const archived = isCheckpoint(seq) || belongsToFolded(seq)
+      if (archived) {
+        if (first === -1) first = index
+        endIdx = index
+        continue
+      }
+      if (first !== -1) break
+    }
+    if (first === -1 || endIdx < first) return null
+    // A no-op check: one checkpoint node whose text is already the merged
+    // library-only checkpoint means the collision (or `/compact`) already ran;
+    // otherwise a repeated trigger would rewrite the same node again and again.
+    const shadowed = nodes.slice(first, endIdx + 1)
+    if (shadowed.length === 1 && isCheckpoint(shadowed[0] as SessionSeq)) {
+      const current = session.eventAt(shadowed[0] as SessionSeq)
+      const currentText = current?.type === 'user/message'
+        ? current.data.content.map(block => block.type === 'text' ? block.text : '').join('')
+        : ''
+      if (currentText === this.engine.renderCheckpoint(sessionId)) {
+        this.pendingArchived.delete(sessionId)
+        return null
+      }
+    }
+    // Trim the tail until the range is tool-pairing balanced on both ends.
+    while (endIdx >= first) {
+      if (toolPairingBalancedBefore(session, nodes[first] as SessionSeq)
+        && toolPairingBalancedAfter(session, nodes[endIdx] as SessionSeq)) break
+      endIdx -= 1
+    }
+    if (endIdx < first) return null
+    const shadowedSeqs = nodes.slice(first, endIdx + 1)
+    const checkpointText = this.engine.renderCheckpoint(sessionId)
+    const owner = findOpenTurn(events)
+    const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, {
+      owner,
+      ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
+      ...options.signal === undefined ? {} : { signal: options.signal },
+    })
+    // Record the mechanical recall weights this pack carried (the
+    // `[库内回读权重: …]` line), so the pack is reconstructable. The record is
+    // ignorable metadata and never enters the resident prefix.
+    const merged = packed.packedLibraries[0] ?? libraries[0]
+    if (merged !== undefined) {
+      try {
+        appendPluginRecord(session, PACK_RECORD_TYPE, {
+          libraryId: merged.libraryId,
+          turnIds: [...merged.turnIds],
+          recallCount: merged.recallCount,
+          weights: packed.weights ?? '',
+        })
+      } catch {
+        // Plugin records are ignorable metadata; failing one must not break compaction.
+      }
+    }
+    // The whole pending set is now folded into the new checkpoint.
+    this.pendingArchived.delete(sessionId)
+    return result
   }
 
   /**

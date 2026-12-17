@@ -26,6 +26,7 @@ import {
   extractKeywords,
   generateTurnSummary,
   hardTruncateChars,
+  RECALL_ANCHOR_OPEN,
   renderTurnSummaryTag,
   uniqueToolNames,
 } from './summarizer.js'
@@ -155,6 +156,12 @@ export interface PackOutcome {
   readonly packedLibraries: readonly LibraryRecord[]
   readonly archivedTurnIds: readonly number[]
   readonly hotTurnIds: readonly number[]
+  /**
+   * The mechanical recall-weight line (`[库内回读权重: …]`) the pack prompt
+   * carries, derived from the disk recall counters. Empty when nothing was
+   * recalled. It is never part of the resident prefix.
+   */
+  readonly weights: string
 }
 
 /**
@@ -328,7 +335,11 @@ export class IndexContextEngine {
       const turn = state.turns.get(turnId)
       if (turn === undefined) continue
       const pending = state.pending.get(turnId) ?? generateTurnSummary(turn, this.options.indexMaxChars)
-      const text = hardTruncateChars(pending.text, this.options.indexMaxChars)
+      // The summary generator already bounds the text to `indexMaxChars`,
+      // keeping the code-authored read-back anchor and the interrupted marker
+      // whole inside that budget. Do not re-truncate here: a second cut would
+      // be allowed to slice the anchor off in the middle of a full summary.
+      const text = pending.text
       const tools = uniqueToolNames(turn)
       const keywords = extractKeywords(`${text} ${turn.userText} ${tools.join(' ')}`)
       const record: FrozenSummaryRecord = Object.freeze({
@@ -461,20 +472,25 @@ export class IndexContextEngine {
    */
   packLibrary(sessionId: string): PackOutcome {
     const state = this.state(sessionId)
-    const frozen = [...state.summaries.values()].sort((a, b) => a.turnId - b.turnId)
     const toFreeze = state.hot.filter(turnId => !state.summaries.has(turnId))
     const outcome = toFreeze.length === 0
       ? { reason: 'overflow' as ArchiveReason, archivedTurnIds: [] as readonly number[], hotTurnIds: [...state.hot] }
       : this.archiveHot(state, toFreeze, 'overflow')
     const all = [...state.summaries.values()].sort((a, b) => a.turnId - b.turnId)
+    const weights = this.renderPackWeights(sessionId)
     if (all.length === 0) {
-      return { packedLibraries: [...state.libraries], archivedTurnIds: outcome.archivedTurnIds, hotTurnIds: [...state.hot] }
+      return {
+        packedLibraries: [...state.libraries],
+        archivedTurnIds: outcome.archivedTurnIds,
+        hotTurnIds: [...state.hot],
+        weights,
+      }
     }
     const turnIds = all.map(record => record.turnId)
     const recallCount = turnIds.reduce((sum, turnId) => sum + (state.recall.get(turnId) ?? 0), 0)
     const library: LibraryRecord = Object.freeze({
       libraryId: libraryIdOf(turnIds),
-      name: this.libraryName(all),
+      name: this.libraryName(state, all),
       from: turnIds[0] as number,
       to: turnIds[turnIds.length - 1] as number,
       turnIds: Object.freeze(turnIds),
@@ -485,13 +501,26 @@ export class IndexContextEngine {
     // folds every Tier-1 tag into the new library. There is no parent directory.
     state.libraries.splice(0, state.libraries.length, library)
     for (const turnId of turnIds) state.folded.add(turnId)
-    void frozen
-    return { packedLibraries: [library], archivedTurnIds: outcome.archivedTurnIds, hotTurnIds: [...state.hot] }
+    return {
+      packedLibraries: [library],
+      archivedTurnIds: outcome.archivedTurnIds,
+      hotTurnIds: [...state.hot],
+      weights,
+    }
   }
 
-  /** High-density library name: the highest-recall summaries, condensed. */
-  private libraryName(records: readonly FrozenSummaryRecord[]): string {
-    const ranked = [...records].sort((a, b) => b.chars - a.chars || a.turnId - b.turnId).slice(0, 3)
+  /**
+   * High-density library name: the highest-recall summaries, condensed.
+   *
+   * Ranking is by disk recall count first (the same mechanical signal the
+   * pack prompt carries), then by summary length, then by turn id — so the
+   * library name always points at what the agent actually re-read.
+   */
+  private libraryName(state: MutableSessionState, records: readonly FrozenSummaryRecord[]): string {
+    const recallOf = (record: FrozenSummaryRecord): number => state.recall.get(record.turnId) ?? 0
+    const ranked = [...records]
+      .sort((a, b) => recallOf(b) - recallOf(a) || b.chars - a.chars || a.turnId - b.turnId)
+      .slice(0, 3)
     const budget = Math.max(24, Math.min(72, Math.floor(this.options.indexMaxChars * 0.45)))
     return ranked.map(record => condenseSummaryText(record.text, budget)).join(' / ')
   }
@@ -782,14 +811,14 @@ export class IndexContextEngine {
       state.turns.set(candidate.turnId, candidate)
       if (!rawSummaries.some(summary => summary?.turnId === candidate.turnId)) {
         const summary = generateTurnSummary(candidate, this.options.indexMaxChars)
-        state.pending.set(candidate.turnId, { text: hardTruncateChars(summary.text, this.options.indexMaxChars), source: summary.source })
+        state.pending.set(candidate.turnId, { text: summary.text, source: summary.source })
       }
     }
     state.hot.splice(0, state.hot.length, ...(raw.hot as number[]).filter(id => Number.isSafeInteger(id) && state.turns.has(id)))
     for (const summary of rawSummaries) {
       if (typeof summary !== 'object' || summary === null || !Number.isSafeInteger(summary.turnId) || (summary.turnId as number) <= 0) continue
       if (typeof summary.text !== 'string') continue
-      const text = hardTruncateChars(summary.text, this.options.indexMaxChars)
+      const text = truncateKeepingAnchor(summary.text, this.options.indexMaxChars)
       const tools = Array.isArray(summary.tools)
         ? (summary.tools as unknown[]).filter((item): item is string => typeof item === 'string')
         : []
@@ -900,6 +929,31 @@ function libraryIdOf(turnIds: readonly number[]): string {
   const first = turnIds[0] ?? 0
   const last = turnIds[turnIds.length - 1] ?? first
   return `lib_${first}-${last}`
+}
+
+/**
+ * Truncate a restored summary to the current budget while keeping its
+ * code-authored read-back anchor whole.
+ *
+ * A snapshot written under a larger `indexMaxChars` can exceed today's budget.
+ * A plain hard cut would slice the `[回读: Turn N]` anchor written by code; the
+ * anchor is preserved first and the body is shortened to fit after it.
+ *
+ * @param text - persisted summary text.
+ * @param maxChars - current hard character budget.
+ * @returns text within the budget, anchor intact when present.
+ */
+function truncateKeepingAnchor(text: string, maxChars: number): string {
+  if (Array.from(text).length <= maxChars) return text
+  if (!text.startsWith(RECALL_ANCHOR_OPEN)) return hardTruncateChars(text, maxChars)
+  const close = text.indexOf(']')
+  if (close === -1) return hardTruncateChars(text, maxChars)
+  const anchor = text.slice(0, close + 1)
+  const anchorLength = Array.from(anchor).length
+  if (anchorLength >= maxChars) return hardTruncateChars(anchor, maxChars)
+  const rest = text.slice(close + 1).replace(/^ /, '')
+  const bodyBudget = Math.max(0, maxChars - anchorLength - 1)
+  return bodyBudget === 0 ? anchor : `${anchor} ${hardTruncateChars(rest, bodyBudget)}`
 }
 
 /** Local head/tail preview (avoids a second import cycle with views). */

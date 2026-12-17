@@ -141,7 +141,9 @@ describe('plugin lifecycle: load with real dsh services', () => {
     const rawParams = JSON.stringify(raw?.parameters)
     expect(rawParams).toContain('turn_id')
     expect(rawParams).toContain('"required":["turn_id"]')
-    expect(rawParams).not.toContain('offset')
+    // `offset` is the optional continuation line printed by the previous page;
+    // `limit` stays an internal bound, never a model-facing knob.
+    expect(rawParams).toContain('"offset"')
     expect(rawParams).not.toContain('limit')
     const archive = ctx.tools.get('read_archived_output')
     expect(JSON.stringify(archive?.parameters)).toContain('archive_id')

@@ -142,8 +142,10 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
    merged sideways into **one** library, guided by the disk `recall_count` weights.
 2. **Raw → index.** Every hot turn still injected is frozen into a Tier-1 summary and
    folded into that library.
-3. **Replacement.** The archived surface prefix is replaced by one new checkpoint carrying
-   the merged library block; earlier checkpoint nodes are never rewritten.
+3. **Replacement.** Every earlier checkpoint node plus the folded turn nodes (the whole
+   archived surface prefix) are replaced by **one** merged checkpoint carrying the single
+   library block. A regular freeze batch still never rewrites an earlier checkpoint — only
+   a collision folds stale nodes away, so `open_library` never sees a merged-away library id.
 4. **Retry.** On provider overflow the agent is told to retry.
 5. **Ultimate fallback.** If a single unfinished turn alone still exceeds the window, its
    progress is archived as an `interrupted` summary, the window is cleared, and the turn
@@ -246,7 +248,7 @@ place (Cordis `fiber.update`) without duplicating tools or prompt sections.
 | tool | arguments | what it does |
 | --- | --- | --- |
 | `open_library` | `library_id` (required) | expand one Tier-2 library into its Tier-1 turn summaries, ordered by recall count |
-| `get_turn_raw` | `turn_id` (required) | read the lossless cold-ledger raw record of one turn; bumps its disk `recall_count` |
+| `get_turn_raw` | `turn_id` (required), `offset?` (continuation line from the previous page) | read the lossless cold-ledger raw record of one turn; bumps its disk `recall_count` |
 | `read_archived_output` | `archive_id` (required), optional `offset` / `limit` / `keyword` | **DSH compatibility layer** — page through an oversized tool output truncated to disk |
 
 The two resident tools keep the minimal v1.0.0 schema: a single required id. Paging is an

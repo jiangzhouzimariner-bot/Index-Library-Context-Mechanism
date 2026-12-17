@@ -307,12 +307,15 @@ describe('transient folding: stored get_turn_raw beyond 2 KiB is still exempt fr
     expect(first.text).not.toContain('[tool output archived:')
     expect(first.text).toContain('entry 1:')
     expect(first.text).toContain('[turn 1 raw | lines 1-')
-    // The raw record is larger than one page: the footer points to the continuation.
-    expect(first.text).toContain('get_turn_raw again with turn_id=1')
-    // A second call is still bounded and not recursively archived.
-    const second = await executeToolStep(ctx, agent, 3, 2, 'call-raw-2', 'get_turn_raw', { turn_id: 1 })
+    // The raw record is larger than one page: the footer prints the next offset.
+    expect(first.text).toContain('call get_turn_raw with turn_id=1 and offset=121')
+    // Passing that offset returns the continuation page, not page 1 again.
+    const second = await executeToolStep(ctx, agent, 3, 2, 'call-raw-2', 'get_turn_raw', { turn_id: 1, offset: 121 })
     expect(second.isError).toBe(false)
     expect(second.text.length).toBeLessThan(10_000)
+    expect(second.text).toContain('[turn 1 raw | lines 121-')
+    expect(second.text).toContain('entry 121:')
+    expect(second.text).not.toContain('entry 1:')
     finishTurn(session, 3, 12, 'done <turn_index>read raw turn one</turn_index>')
   })
 })

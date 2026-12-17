@@ -472,3 +472,66 @@ function renderTag(engine: IndexContextEngine, sessionId: string, turnId: number
   const text = engine.summaryOf(sessionId, turnId)?.text ?? ''
   return `<turn_summary turn="${turnId}">${text}</turn_summary>`
 }
+
+describe('IndexContextEngine: mechanical recall guides the pack (bug fixes)', () => {
+  it('libraryName ranks by disk recall count first, not summary length', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 200 }, root)
+      // turn 1 is long (biggest chars), turn 2 is short but gets recalled most.
+      engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: `<turn_index>${'a'.repeat(120)}</turn_index>` }))
+      engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: '<turn_index>short recalled item</turn_index>' }))
+      engine.ingestTurn('s', makeRawTurn(3, { finalAssistantText: '<turn_index>medium plain item</turn_index>' }))
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      const packed = engine.packLibrary('s')
+      const name = packed.packedLibraries[0]?.name ?? ''
+      expect(name.startsWith('short recalled item')).toBe(true)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('packLibrary returns the [库内回读权重: …] line derived from the disk counters', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10 }, root)
+      for (let turn = 1; turn <= 3; turn += 1) engine.ingestTurn('s', makeRawTurn(turn))
+      engine.readBack('s', 2)
+      engine.readBack('s', 2)
+      const packed = engine.packLibrary('s')
+      expect(packed.weights).toContain('[库内回读权重: ')
+      expect(packed.weights).toContain('Turn 2 (被回读 2次)')
+      // The weights never enter the resident prefix.
+      expect(engine.renderCheckpoint('s')).not.toContain('库内回读权重')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: anchor and interrupted marker survive the budget (bug fixes)', () => {
+  it('a full-budget summary keeps its code-authored [回读: Turn N] anchor whole', async () => {
+    const { generateTurnSummary } = await import('../src/core/summarizer.js')
+    const turn = makeRawTurn(5, {
+      finalAssistantText: `<turn_index>${'z'.repeat(400)}</turn_index>`,
+      recalledTurnIds: [2, 7],
+    })
+    const result = generateTurnSummary(turn, 64)
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(64)
+    expect(result.text.startsWith('[回读: Turn 2, Turn 7]')).toBe(true)
+  })
+
+  it('the interrupted marker is kept whole even when the fallback body fills the budget', async () => {
+    const { extractFallbackSummary } = await import('../src/core/summarizer.js')
+    const turn = makeRawTurn(6, {
+      userText: 'investigate crash '.repeat(20),
+      finalAssistantText: 'found root cause '.repeat(20),
+      partial: true,
+    })
+    const summary = extractFallbackSummary(turn, 120)
+    expect(Array.from(summary).length).toBeLessThanOrEqual(120)
+    expect(summary).toContain('(turn was interrupted before it finished)')
+  })
+})

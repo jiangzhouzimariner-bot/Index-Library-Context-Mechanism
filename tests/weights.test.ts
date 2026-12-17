@@ -188,3 +188,31 @@ describe('mechanical recall: tool outputs feed the cold ledger too', () => {
     expect(derivedText(harness.session)).toContain('turn 2')
   })
 })
+
+describe('mechanical recall: anchor survives a full-budget archive', () => {
+  it('get_turn_raw on turn 1 puts [回读: Turn 1] at the front of a full-length frozen summary', async () => {
+    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 64 }, 'anchor-budget')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+
+    await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>short topic one</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>short topic two</turn_index>' })
+
+    // Turn 3 reads turn 1 back and writes a model tag that exactly fills the budget.
+    beginTurn(session, 3)
+    await runPreStep(ctx, agent, 3)
+    await executeToolStep(ctx, agent, 3, 1, 'call-raw-1', 'get_turn_raw', { turn_id: 1 })
+    finishTurn(session, 3, 2, `continuing <turn_index>${'x'.repeat(64)}</turn_index>`)
+    // Turn 4 lets the rolling window archive turn 3.
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    finishTurn(session, 4, 1, 'four <turn_index>four</turn_index>')
+
+    const summary = compaction.currentEngine.summaryOf('anchor-budget', 3)
+    expect(summary?.archived).toBe(true)
+    // The bottom [回读: Turn 1] anchor is intact in front of the bounded body.
+    expect(summary?.text.startsWith('[回读: Turn 1]')).toBe(true)
+    expect(Array.from(summary?.text ?? '').length).toBeLessThanOrEqual(64)
+    expect(compaction.currentEngine.renderCheckpoint('anchor-budget')).toContain('[回读: Turn 1]')
+  })
+})

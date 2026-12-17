@@ -60,8 +60,27 @@ export function makeTempDir(prefix = 'dsh-index-context-'): string {
   return mkdtempSync(join(tmpdir(), prefix))
 }
 
-/** Remove a temp directory produced by {@link makeTempDir}. */
+/**
+ * Remove a temp directory produced by {@link makeTempDir}.
+ *
+ * The plugin persists its engine snapshot with a 50 ms debounce and flushes on
+ * unload, so a pending async write can race a synchronous `rmSync` and leave
+ * the directory non-empty (ENOTEMPTY/EBUSY). Retry briefly instead of failing
+ * the test on that cleanup race.
+ */
 export function cleanupTempDir(dir: string): void {
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      rmSync(dir, { recursive: true, force: true })
+      return
+    } catch (error: unknown) {
+      const code = (error as { code?: string }).code
+      if (code !== 'ENOTEMPTY' && code !== 'EBUSY' && code !== 'EPERM' && code !== 'EACCES') throw error
+      // Short synchronous sleep (10 ms) without blocking the event loop for long.
+      const wait = new Int32Array(new SharedArrayBuffer(4))
+      Atomics.wait(wait, 0, 0, 10)
+    }
+  }
   rmSync(dir, { recursive: true, force: true })
 }
 

@@ -90,22 +90,33 @@ export function extractFallbackSummary(turn: RawTurnRecord, maxChars: number): s
   const topicSource = normalizeSummaryText(turn.userText)
   const outcomeSource = normalizeSummaryText(stripTurnIndexTags(turn.finalAssistantText))
   const tools = uniqueToolNames(turn)
-  const topic = hardTruncateChars(topicSource, Math.max(12, Math.min(72, Math.floor(maxChars * 0.35))))
-  const outcomeBudget = Math.max(12, Math.floor(maxChars * 0.45))
+  const interrupted = turn.partial === true
+  const interruptedTag = '(turn was interrupted before it finished)'
+  // Reserve the interrupted marker up front so a full summary can never push
+  // it past the hard budget.
+  const markerCost = interrupted ? Array.from(interruptedTag).length + 3 : 0
+  const bodyBudget = Math.max(12, maxChars - markerCost)
+  const topic = hardTruncateChars(topicSource, Math.max(12, Math.min(72, Math.floor(bodyBudget * 0.35))))
+  const outcomeBudget = Math.max(12, Math.floor(bodyBudget * 0.45))
   const outcome = hardTruncateChars(outcomeSource, outcomeBudget)
   const toolPart = tools.length > 0 ? `Tools: ${tools.join(', ')}` : 'Tools: none'
   const parts: string[] = []
   if (topic.length > 0) parts.push(`Topic: ${topic}`)
   parts.push(toolPart)
   if (outcome.length > 0) parts.push(`Outcome: ${outcome}`)
-  if (turn.partial === true) parts.push('(turn was interrupted before it finished)')
-  const composed = parts.join(' | ')
-  return hardTruncateChars(composed, maxChars)
+  const body = hardTruncateChars(parts.join(' | '), bodyBudget)
+  if (!interrupted) return body
+  return body.length > 0 ? `${body} | ${interruptedTag}` : interruptedTag
 }
 
 /**
  * Produce the immutable summary text for a turn.
- * The model-authored `<turn_index>` wins; the deterministic extractor is the silent fallback.
+ *
+ * The returned text never exceeds `maxChars` code points. The code-authored
+ * read-back anchor and the interrupted marker are part of that budget and are
+ * never truncated: the body is shortened first, so a full-length summary can
+ * not silently lose them.
+ *
  * @param turn - raw turn record.
  * @param maxChars - hard character budget.
  * @returns text and provenance.
@@ -115,11 +126,17 @@ export function generateTurnSummary(
   maxChars: number,
 ): { readonly text: string; readonly source: 'model' | 'fallback' } {
   const anchor = renderRecallAnchor(turn.recalledTurnIds ?? [])
-  const body = generateSummaryBody(turn, maxChars)
-  // The anchor is prepended after the body is truncated so it is never cut off:
-  // it is the one part of the summary the code, not the model, authored.
+  const anchorCost = anchor.length === 0 ? 0 : Array.from(anchor).length + 1
+  const bodyBudget = Math.max(1, maxChars - anchorCost)
+  const body = generateSummaryBody(turn, bodyBudget)
   const composed = anchor.length === 0 ? body.text : `${anchor} ${body.text}`
-  return { text: sanitizeSummaryBody(hardTruncateChars(composed, maxChars + anchor.length)), source: body.source }
+  const bounded = hardTruncateChars(composed, maxChars)
+  // If the body filled the budget the anchor still fits because the body was
+  // sized to leave room for it; verify and keep the anchor whole either way.
+  const safe = anchor.length === 0 || bounded.startsWith(anchor)
+    ? bounded
+    : `${anchor} ${hardTruncateChars(body.text, Math.max(0, maxChars - anchorCost))}`
+  return { text: sanitizeSummaryBody(hardTruncateChars(safe, maxChars)), source: body.source }
 }
 
 /** Generate the summary body (no read-back anchor) for one turn. */
