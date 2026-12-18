@@ -44,7 +44,7 @@ one library, keeps the interrupted turn's Tier-1 summary resident, replaces the 
 one checkpoint, and returns `retry`. That keeps the
 session alive and lossless, but the turn is split across multiple context windows. Freeze
 batches only run when `2n` turns fit inside the window (see
-[Scenario comparison](#scenario-comparison--chat-development-extreme)).
+[Scenario comparison](#scenario-comparison--light-chat-chat-development-extreme)).
 
 **Mitigations if you hit that:**
 
@@ -83,17 +83,18 @@ that ships both primitives.
 
 ---
 
-## Scenario comparison — chat, development, extreme
+## Scenario comparison — light chat, chat, development, extreme
 
 The tables below come from an analytical model of the mechanism under one fixed
 configuration. The comparison has two dimensions: **this mechanism vs conventional LLM
-compaction** inside each workload, and **the same mechanism across the three workloads** —
-the three tables share the same rows, so reading across them shows how the operating
+compaction** inside each workload, and **the same mechanism across the four workloads** —
+the four tables share the same rows, so reading across them shows how the operating
 regime changes.
 
 ### Model and workloads
 
-- Context limit **1,000,000 tokens**; tool definitions **20,000 tokens** (constant prefix).
+- Context limit **1,000,000 tokens**; tool definitions **20,000 tokens** (constant prefix),
+  **1,000 tokens** in the light-chat scenario.
 - **100 turns × 100 steps** = 10,000 requests, one request per step.
 - **`mode: freeze`, `hotWindowTurns: 5`** (window capacity `2n = 10` turns; first freeze at
   the end of turn 10), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
@@ -113,6 +114,8 @@ regime changes.
 
 Workloads (visible tokens per turn):
 
+- **Light chat** — 1k tool definitions; 1k user input + 5k tool output + 4k model output =
+  **10k** visible; net growth 10k/turn (no archived-output read-backs).
 - **Chat** — 20k tool output + 20k model output = **40k** visible; net growth 40k/turn
   (no archived-output read-backs).
 - **Regular development** — 100k tool output + 100k model output + 100k archived-output
@@ -120,7 +123,25 @@ Workloads (visible tokens per turn):
 - **Extreme** — 300k tool output + 300k model output + 200k archived-output read-back =
   **800k** visible; net growth ~605k/turn.
 
-### Table 1 — Chat (40k per turn)
+### Table 1 — Light chat (10k per turn, 1k tool definitions)
+
+| dimension | this plugin | conventional LLM compaction |
+| --- | --- | --- |
+| operating path / count | **freeze path**: batches freeze at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **1 compaction** (turn 100, step 92) |
+| what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
+| peak / average prompt | **112k / 79k** | 1.00M / 500k |
+| cumulative input | **0.786B** | 5.00B |
+| uncached prefill | **1.91M** | 2.01M |
+| KV hit rate | 99.76% | **99.96%** |
+| model output | 0.40M | 0.41M (includes 5k summary) |
+| input + output | **0.786B** | 5.00B |
+| cost-equivalent (cache at 0.1×) | **80.3M** | 502M |
+| detail retention | lossless cold ledger, pageable per turn | details outside the summary are lost |
+| delta | input **−84%**, equivalent **−84%**, uncached −5%, hit −0.20 pp | — |
+
+No-compaction full context: overflows at turn 100, step 92 (9991 steps done; 5.00B cumulative input).
+
+### Table 2 — Chat (40k per turn)
 
 | dimension | this plugin | conventional LLM compaction |
 | --- | --- | --- |
@@ -138,7 +159,7 @@ Workloads (visible tokens per turn):
 
 No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25B cumulative input).
 
-### Table 2 — Regular development (300k per turn, ~205k net)
+### Table 3 — Regular development (300k per turn, ~205k net)
 
 | dimension | this plugin | conventional LLM compaction |
 | --- | --- | --- |
@@ -156,7 +177,7 @@ No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25
 
 No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M cumulative input).
 
-### Table 3 — Extreme (800k per turn, ~605k net)
+### Table 4 — Extreme (800k per turn, ~605k net)
 
 | dimension | this plugin | conventional LLM compaction |
 | --- | --- | --- |
@@ -176,24 +197,32 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 
 ### Reading both dimensions
 
-- **Vs conventional LLM compaction.** In chat the freeze path keeps the average prompt at
-  315k and cuts cumulative input by 37% (3.15B vs 5.02B) and cost-equivalent by 37% (322M
-  vs 509M). In regular development and extreme the mechanism runs on the collision path
-  before freeze can trigger; cumulative input is close to LLM compaction (5.19B vs 5.12B;
-  5.23B vs 5.17B), but uncached prefill is 22% / 30% lower, the hit rate is 0.3 / 1.0
-  points higher, and no LLM summary calls are made (saving 30M / 80M summary input tokens).
+- **Vs conventional LLM compaction.** In light chat the freeze path keeps the average
+  prompt at 79k and cuts cumulative input and cost-equivalent by 84% (0.786B vs 5.00B; 80.3M
+  vs 502M); the hit rate is 0.2 points lower only because compaction barely runs, so its
+  prefix rarely changes. In chat the average prompt is 315k and cumulative input and
+  cost-equivalent are 37% lower (3.15B vs 5.02B; 322M vs 509M). In regular development and
+  extreme the mechanism runs on the collision path before freeze can trigger; cumulative
+  input is close to LLM compaction (5.19B vs 5.12B; 5.23B vs 5.17B), but uncached prefill
+  is 22% / 30% lower, the hit rate is 0.3 / 1.0 points higher, and no LLM summary calls are
+  made (saving 30M / 80M summary input tokens).
 - **Across scenarios (same mechanism).** Freeze needs `2n` turns to fit inside the window:
-  with `n = 5` that means a net growth of ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Chat
-  (40k) qualifies; regular development (~205k) and extreme (~605k) do not, so they run 22 /
-  70 zero-LLM collisions instead of 18 / 0 freeze batches. The overflow regimes sit at
-  similar cumulative input because the "fill to ~1M, then reset" sawtooth averages ≈ `C/2`;
-  what changes across scenarios is uncached prefill (7.6M → 46.9M → 112.6M), hit rate
-  (99.76% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output (2M → 10M → 30M), and
-  cost-equivalent (322M → 561M → 624M vs 509M → 566M → 661M for LLM compaction).
+  with `n = 5` that means a net growth of ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Light
+  chat (10k) and chat (40k) qualify; regular development (~205k) and extreme (~605k) do not,
+  so they run 22 / 70 zero-LLM collisions instead of 18 / 0 freeze batches. The overflow
+  regimes sit at similar cumulative input because the "fill to ~1M, then reset" sawtooth
+  averages ≈ `C/2`; what changes across scenarios is uncached prefill (1.9M → 7.6M → 46.9M →
+  112.6M), hit rate (99.76% → 99.76% → 99.10% → 97.85%), collisions (0 → 0 → 22 → 70),
+  model output (0.4M → 2M → 10M → 30M), and cost-equivalent (80M → 322M → 561M → 624M vs
+  502M → 509M → 566M → 661M for LLM compaction).
 - **No compaction and sliding window, for reference:** the full-context baseline stops in
-  turn 25 / 4 / 2 in the three scenarios; a sliding window stays near 1M and re-prefills
-  almost every request — 8.8B / 9.8B / 9.9B cumulative input with 15.9% / 3.7% / 2.6% hit
-  rates.
+  turn 100 / 25 / 4 / 2; a sliding window stays near 1M and re-prefills almost every
+  request — 5.0B / 8.8B / 9.8B / 9.9B cumulative input with 99.8% / 15.9% / 3.7% / 2.6% hit
+  rates. Light chat's 99.8% is an artifact of a 100-turn run that barely exceeds the window;
+  at 1,000 turns the same workload collapses to 95.0B cumulative input at a 5.4% hit rate.
+- **Longer horizon (1,000 turns).** Light chat keeps the freeze path with zero overflows
+  while conventional compaction runs 10 full-history summaries (50.0B cumulative input,
+  5.02B cost-equivalent).
 - **Tuning `n`:** with `hotWindowTurns: 1` (capacity 2 turns), regular development also
   stays on the freeze path in this model (0 overflows, 4.01B cumulative input, ~446M
   cost-equivalent).
