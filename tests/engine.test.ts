@@ -275,6 +275,42 @@ describe('IndexContextEngine: Tier-2 libraries and open_library', () => {
     }
   })
 
+  it('packLibrary keeps a requested resident turn out of the library and in the checkpoint', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 120 }, root)
+      for (let turn = 1; turn <= 3; turn += 1) {
+        engine.ingestTurn('s', makeRawTurn(turn, {
+          userText: `request ${turn}`,
+          finalAssistantText: `done <turn_index>topic number ${turn}</turn_index>`,
+        }))
+      }
+      engine.ingestTurn('s', makeRawTurn(4, {
+        userText: 'interrupted request 4',
+        assistantTexts: ['partial answer 4'],
+        finalAssistantText: 'partial answer 4',
+        partial: true,
+      }))
+      const packed = engine.packLibrary('s', { keepResidentTurnIds: [4] })
+      expect(packed.packedLibraries).toHaveLength(1)
+      expect(packed.packedLibraries[0]?.libraryId).toBe('lib_1-3')
+      expect(packed.packedLibraries[0]?.turnIds).toEqual([1, 2, 3])
+      expect(packed.residentTurnIds).toEqual([4])
+      const checkpoint = engine.renderCheckpoint('s')
+      expect(checkpoint).toContain('lib_1-3 · turns 1-3 ·')
+      expect(checkpoint).toContain('<turn_summary turn="4">')
+      expect(checkpoint).toContain('(turn was interrupted before it finished)')
+      expect(checkpoint).not.toContain('<turn_summary turn="1">')
+      expect(engine.renderImmutableSummaries('s')).toContain('<turn_summary turn="4">')
+      expect(engine.archivedTurns('s')).toEqual([1, 2, 3, 4])
+      const opened = engine.openLibrary('s', { libraryId: 'lib_1-3' })
+      expect([...opened.matchedTurnIds].sort((a, b) => a - b)).toEqual([1, 2, 3])
+      expect(engine.getTurnRaw('s', 4, { offset: 1, limit: 20 })?.text).toContain('interrupted request 4')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
   it('openLibrary(libraryId) expands a library ranked by recall; unknown ids are explicit', () => {
     const root = makeTempDir()
     try {

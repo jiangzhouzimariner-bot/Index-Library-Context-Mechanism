@@ -1,14 +1,15 @@
 /**
- * Overflow / compaction ("撞线一锅端") tests.
+ * Overflow / compaction ("撞线兜底") tests.
  *
  * v1.0.0 rule: there is no percentage-based proactive pressure trigger. The
  * only background work is the freeze-window rotation (`2n`). A collision —
  * a provider context-window overflow or an explicit `/compact` — does:
  *
  * 1. adopt every turn still present in the log (including an interrupted one);
- * 2. pack every Tier-1 summary, plus any existing Tier-2 library, into ONE new
- *    Tier-2 library (libraries merge sideways, there is no parent directory);
- * 3. turn the whole hot window into Tier-1 summaries and fold them into the library.
+ * 2. pack every earlier Tier-1 summary, plus any existing Tier-2 library, into
+ *    ONE new Tier-2 library (libraries merge sideways, there is no parent directory);
+ * 3. keep the interrupted open turn's Tier-1 summary resident in the checkpoint;
+ * 4. turn earlier hot turns into Tier-1 summaries and fold them into the library.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import * as plugin from '../src/index.js'
@@ -43,7 +44,7 @@ function longReply(turn: number): string {
   return `analysis ${turn}: ${'lorem ipsum dolor sit amet '.repeat(120)} <turn_index>turn ${turn} condensed outcome</turn_index>`
 }
 
-describe('overflow: request-error collision packs everything into one library', () => {
+describe('overflow: request-error collision packs earlier turns into one library', () => {
   it('archives every hot turn at once, collapses the surface, and returns retry', async () => {
     const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 160 }, 'overflow-session')
     const { ctx, session, agent } = harness
@@ -357,16 +358,25 @@ describe('overflow: a turn still in the context is always indexed first', () => 
     expect(raw?.text).toContain('partial answer 4')
     expect(raw?.text).toContain('i'.repeat(3000))
 
-    // The library carries it, and its verbatim body no longer occupies the surface.
+    // Earlier turns go into the library; the interrupted turn's summary stays resident.
+    const libraries = compaction.currentEngine.libraries('interrupted-session')
+    expect(libraries).toHaveLength(1)
+    expect(libraries[0]?.libraryId).toBe('lib_1-3')
+    expect(libraries[0]?.turnIds).toEqual([1, 2, 3])
     const text = derivedText(session)
-    expect(text).toContain('lib_1-4 · turns 1-4')
+    expect(text).toContain('lib_1-3 · turns 1-3')
+    expect(text).not.toContain('lib_1-4')
+    expect(text).toContain('<turn_summary turn="4">')
+    expect(text).toContain('(turn was interrupted before it finished)')
+    expect(text).not.toContain('<turn_summary turn="1">')
     expect(text).not.toContain('i'.repeat(3000))
     expect(text).not.toContain('p'.repeat(2000))
     expect(text.length).toBeLessThan(5_000)
-    // Its Tier-1 summary is retrievable through the library.
-    const opened = compaction.currentEngine.openLibrary('interrupted-session', { libraryId: 'lib_1-4' })
-    expect(opened.matchedTurnIds).toContain(4)
-    expect(opened.text).toContain('turn 4')
+    // The resident summary is not a library member; its raw record stays pageable.
+    const opened = compaction.currentEngine.openLibrary('interrupted-session', { libraryId: 'lib_1-3' })
+    expect([...opened.matchedTurnIds].sort((a, b) => a - b)).toEqual([1, 2, 3])
+    const summary = compaction.currentEngine.summaryOf('interrupted-session', 4)
+    expect(summary?.text).toContain('(turn was interrupted before it finished)')
   })
 
   it('marks a recovered interrupted summary so it is not read as a completed outcome', async () => {
@@ -396,6 +406,9 @@ describe('overflow: a turn still in the context is always indexed first', () => 
     expect(summary).toBeDefined()
     expect(summary?.text).toContain('half finished request')
     expect(summary?.text).toContain('interrupted')
+    // Turn 1 is folded into the library; the interrupted turn 2 stays resident.
+    expect(derivedText(session)).toContain('lib_1-1 · turns 1-1')
+    expect(derivedText(session)).toContain('<turn_summary turn="2">')
   })
 
   it('never lets a checkpoint message be ingested as user text', async () => {

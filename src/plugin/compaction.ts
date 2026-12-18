@@ -13,7 +13,8 @@
  * There is no percentage-based pressure trigger: compaction runs only when the
  * provider reports a context-window overflow or when the user runs `/compact`.
  * A regular freeze batch is projected incrementally as append-only Turn-1
- * summaries; a collision packs everything into one Tier-2 library.
+ * summaries; a collision packs earlier turns into one Tier-2 library and keeps
+ * the interrupted turn's summary resident.
  *
  * @module dsh-plugin-index-context/plugin/compaction
  */
@@ -296,10 +297,12 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   /**
    * Collision fallback, step 1 + step 2: weighted library pack plus raw-to-summary.
    *
-   * Only a provider overflow (or `/compact`) reaches here. Every Tier-1
-   * summary — including the ones already folded into an older library — is
-   * merged sideways into one Tier-2 library, guided by the disk `recall_count`,
-   * and every turn still loaded in the context is turned into a Tier-1 summary.
+   * Only a provider overflow (or `/compact`) reaches here. Every earlier
+   * Tier-1 summary — including the ones already folded into an older library —
+   * is merged sideways into one Tier-2 library, guided by the disk
+   * `recall_count`. The interrupted open turn's Tier-1 summary stays resident
+   * in the checkpoint instead of being folded into the library, so the model
+   * can continue after the retry.
    *
    * There is deliberately no percentage-based background trigger: the prefix
    * changes only when the window genuinely overflows.
@@ -315,9 +318,14 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const session = agent.session
     const sessionId = String(session.id)
     // The open turn is being abandoned, so it must be adopted and summarised too.
+    // Its summary stays resident in the checkpoint; earlier turns go into the library.
+    const openTurn = findOpenTurnInSession(session)
     const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
     if (adopted.length > 0) this.markPending(sessionId, adopted)
-    const packed = this.engine.packLibrary(sessionId)
+    const packed = this.engine.packLibrary(
+      sessionId,
+      openTurn === null ? {} : { keepResidentTurnIds: [openTurn] },
+    )
     this.markPending(sessionId, packed.archivedTurnIds)
     return this.collisionFlush(session, packed, { signal })
   }
@@ -340,10 +348,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           const session = agent.session
           const sessionId = String(session.id)
           // `/compact` must fold everything the model currently sees, including an
-          // interrupted turn that never reached the live ingestion path.
+          // interrupted turn that never reached the live ingestion path. The
+          // interrupted turn's summary stays resident; earlier turns go into the library.
+          const openTurn = findOpenTurnInSession(session)
           const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
           if (adopted.length > 0) this.markPending(sessionId, adopted)
-          const packed = this.engine.packLibrary(sessionId)
+          const packed = this.engine.packLibrary(
+            sessionId,
+            openTurn === null ? {} : { keepResidentTurnIds: [openTurn] },
+          )
           this.markPending(sessionId, packed.archivedTurnIds)
           const result = this.collisionFlush(session, packed, {
             signal: operationSignal,
@@ -420,14 +433,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
 
   /**
    * Collision flush: replace the whole archived prefix — every earlier
-   * checkpoint node plus every folded turn node — with ONE merged checkpoint.
+   * checkpoint node plus every archived turn node — with ONE merged checkpoint.
    *
    * A regular freeze batch only appends a new node and never rewrites an
    * earlier checkpoint (byte-stable prefix). A collision is different: the
-   * pack has merged every Tier-1 summary into one library, so the old
-   * library blocks and the old checkpoint nodes describe libraries that no
+   * pack has merged every non-resident Tier-1 summary into one library, so the
+   * old library blocks and the old checkpoint nodes describe libraries that no
    * longer exist (`open_library("lib_1-4")` would fail after `lib_1-4` merged
-   * into `lib_1-6`). They are folded into the new single checkpoint here.
+   * into `lib_1-6`). They are folded into the new single checkpoint here, which
+   * also carries the interrupted turn's resident Tier-1 summary when present.
    *
    * Works even when nothing is pending: `/compact` on an already-packed
    * session still replaces a stale multi-node prefix with one checkpoint.
@@ -441,29 +455,30 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const sessionId = String(session.id)
     const nodes = [...session.surface.nodes]
     if (nodes.length === 0) return null
-    // Folded turn ids across every library in the merged archive.
+    // Every turn represented in the new checkpoint: the library's folded turns
+    // plus any resident interrupted-turn summary. All of their surface nodes
+    // are shadowed by the merged checkpoint.
     const libraries = this.engine.libraries(sessionId)
-    const folded = new Set<number>()
-    for (const library of libraries) for (const turnId of library.turnIds) folded.add(turnId)
+    const archivedTurns = new Set<number>(this.engine.archivedTurns(sessionId))
     const turnCache = new Map<number, number | undefined>()
     const isCheckpoint = (seq: SessionSeq): boolean => {
       const event = session.eventAt(seq)
       return event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)
     }
-    const belongsToFolded = (seq: SessionSeq): boolean => {
+    const belongsToArchived = (seq: SessionSeq): boolean => {
       const turn = turnOfSurfaceNode(session, seq, turnCache)
-      return turn !== undefined && folded.has(turn)
+      return turn !== undefined && archivedTurns.has(turn)
     }
     let startIdx = 0
     const headEvent = session.eventAt(nodes[0] as SessionSeq)
     if (headEvent?.type === 'system/message') startIdx = 1
-    // Find the contiguous archived prefix: old checkpoints + folded turn nodes.
+    // Find the contiguous archived prefix: old checkpoints + archived turn nodes.
     // Stop at the first node that belongs to a still-hot or open turn.
     let first = -1
     let endIdx = -1
     for (let index = startIdx; index < nodes.length; index += 1) {
       const seq = nodes[index] as SessionSeq
-      const archived = isCheckpoint(seq) || belongsToFolded(seq)
+      const archived = isCheckpoint(seq) || belongsToArchived(seq)
       if (archived) {
         if (first === -1) first = index
         endIdx = index
@@ -473,7 +488,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     }
     if (first === -1 || endIdx < first) return null
     // A no-op check: one checkpoint node whose text is already the merged
-    // library-only checkpoint means the collision (or `/compact`) already ran;
+    // collision checkpoint means the collision (or `/compact`) already ran;
     // otherwise a repeated trigger would rewrite the same node again and again.
     const shadowed = nodes.slice(first, endIdx + 1)
     if (shadowed.length === 1 && isCheckpoint(shadowed[0] as SessionSeq)) {
@@ -583,8 +598,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       return null
     }
     // `renderBatchCheckpoint` skips turns already folded into a library, so a
-    // collision batch (every turn folded) yields a library-only checkpoint and
-    // a regular freeze batch yields the new Tier-1 tags. No heuristic needed.
+    // batch whose turns are all folded yields a library-only checkpoint and a
+    // regular freeze batch yields the new Tier-1 tags. No heuristic needed.
     const checkpointText = this.engine.renderBatchCheckpoint(sessionId, [...pendingTurns])
     const owner = findOpenTurnInSession(session)
     const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, {
