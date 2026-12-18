@@ -355,15 +355,18 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
 ## Install
 
 ```bash
-# from GitHub (the #For-DSH fragment is required: the default branch main carries the host-agnostic engine and adapter, not the DSH plugin)
+# from GitHub — the default branch (For-DSH) is this plugin
+dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism
+
+# an explicit branch ref also works
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # from a local checkout (development)
-dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
+dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ```
 
-The package declares `dsh.bundle.patch`, so `dsh plugin add` registers it as a profile
-bundle automatically. Its patch layer (`cordis.patch.yml`) does two things:
+The package declares `dsh.bundle.patch` (with `dsh.manifestVersion: 1` and
+`engines.dsh`), so `dsh plugin add` registers it as a profile bundle automatically. Its patch layer (`cordis.patch.yml`) does two things:
 
 ```yaml
 - id: compaction-basic
@@ -381,7 +384,7 @@ which this plugin provides.
 > package's `prepare` script, and pnpm blocks build scripts until you allow them. If
 > `dsh plugin add` fails, copy the exact package key pnpm printed into
 > `allowBuilds` in `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:`
-> installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra. At runtime the plugin also needs `@deepseek-ai/dsh-session-store` and `@deepseek-ai/dsh-commands`, which ship with dsh; both are declared as peer dependencies.
+> installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra. The repository's default branch is `For-DSH` (this plugin); the `main` branch carries the host-agnostic engine and adapter instead, so a `github:` install of `main` would find no `dsh.bundle` and activate nothing. At runtime the plugin also needs `@deepseek-ai/dsh-session-store` and `@deepseek-ai/dsh-commands`, which ship with dsh; both are declared as peer dependencies.
 
 ### Manual wiring (if you compose profiles by hand)
 

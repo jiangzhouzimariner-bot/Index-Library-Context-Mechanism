@@ -295,14 +295,18 @@
 ## 安装
 
 ```bash
-# 从 GitHub 安装
+# 从 GitHub 安装 —— 仓库默认分支（For-DSH）就是本插件
+dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism
+
+# 显式指定分支也可以
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # 本地检出（开发用）
-dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
+dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ```
 
-包内声明了 `dsh.bundle.patch`，因此 `dsh plugin add` 会自动把它登记为 profile bundle。
+包内声明了 `dsh.bundle.patch`（连同 `dsh.manifestVersion: 1` 与 `engines.dsh`），因此
+`dsh plugin add` 会自动把它登记为 profile bundle。
 它的 patch 层（`cordis.patch.yml`）做两件事：
 
 ```yaml
@@ -319,7 +323,7 @@ dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
 > **从 git 安装要多一步。** `github:` 安装会通过包的 `prepare` 脚本从源码构建，而 pnpm 默认阻止
 > 构建脚本。若 `dsh plugin add` 失败，把 pnpm 打印的精确包名加到
 > `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml` 的 `allowBuilds` 下，再重跑命令。若是
-> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。安装到 git 时**必须带 `#For-DSH`**：仓库默认分支 `main` 是通用引擎与适配层，不包含 dsh 插件入口；面向 dsh 的插件代码只存在于 `For-DSH` 分支。插件运行时还依赖随 dsh 发布的 `@deepseek-ai/dsh-session-store` 与 `@deepseek-ai/dsh-commands`，二者已声明在 `peerDependencies` 中，由 dsh profile 提供。
+> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。仓库默认分支就是 `For-DSH`（本插件）；`main` 分支是通用引擎与适配层，不包含 `dsh.bundle` 入口，从 `main` 安装不会激活任何东西。插件运行时还依赖随 dsh 发布的 `@deepseek-ai/dsh-session-store` 与 `@deepseek-ai/dsh-commands`，二者已声明在 `peerDependencies` 中，由 dsh profile 提供。
 
 ### 手工接线（不使用 bundle 机制时）
 
