@@ -13,7 +13,9 @@ ephemeral retrieval tools.
 
 Apache-2.0 · TypeScript · Node ≥ 20 · zero runtime dependencies
 
-> **dsh plugin:** the DeepSeek Harness Cordis plugin lives on the `For-DSH` branch.
+> **dsh plugin:** the repository's default branch is `For-DSH`, which carries the
+> DeepSeek Harness Cordis plugin (`dsh.bundle` + `cordis.patch.yml`); this branch (`main`)
+> carries the host-agnostic engine and adapter.
 
 ---
 
@@ -497,7 +499,8 @@ smoke import of the built entries on Node 22 and 24.
   its events in and applies the returned instructions to its surface.
 - The dsh-specific Cordis plugin (compaction service, system-prompt section, message
   projection, `tools/post-execute` watermark, resume/request-error listeners) lives on the
-  `For-DSH` branch.
+  `For-DSH` branch, which is the repository's default branch. `main` intentionally carries
+  no `dsh.bundle` manifest.
 
 ## License
 

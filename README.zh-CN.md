@@ -10,7 +10,8 @@
 
 Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 
-> **dsh 插件：** 面向 DeepSeek Harness 的 Cordis 插件位于 `For-DSH` 分支。
+> **dsh 插件：** 仓库默认分支是 `For-DSH`，面向 DeepSeek Harness 的 Cordis 插件（`dsh.bundle`
+> 与 `cordis.patch.yml`）位于该分支；本分支（`main`）是通用引擎与适配层。
 
 > English version: [README.md](README.md)
 
@@ -427,7 +428,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 - `src/adapter/` 是宿主无关适配层：归一化事件词汇、`IndexContextRuntime` 状态机，以及
   `SurfaceInstruction`。宿主适配只需把事件映射进来，并把返回的指令应用到自己的表面。
 - 面向 dsh 的 Cordis 插件（压缩服务、系统提示段、message projection、`tools/post-execute` 拦截、
-  溢出恢复监听）位于 `For-DSH` 分支。
+  溢出恢复监听）位于 `For-DSH` 分支，也就是仓库默认分支；`main` 刻意不携带 `dsh.bundle` 清单。
 
 ## 许可
 
