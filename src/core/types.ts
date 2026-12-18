@@ -25,8 +25,10 @@ export interface IndexContextOptions {
   mode?: IndexMode
   /**
    * Number of verbatim turns retained in the hot window. In `freeze` mode the
-   * hot window holds up to `2n - 1` turns and freezes the oldest `n` in one shot
-   * when it is full, so the prefix only changes every `n` turns.
+   * hot window holds up to `2n` turns; when turn `2n` (and every `n` turns
+   * after: `3n`, `4n`, …) completes, the oldest `n` turns freeze in one shot
+   * and the remaining `n` stay hot, so the prefix changes only once per `n`
+   * turns.
    */
   hotWindowTurns?: number
   /** Hard character budget for one immutable turn summary. */
@@ -93,17 +95,17 @@ function assertIntegerRange(name: string, value: number, min: number, max: numbe
 /**
  * The hot-window capacity of a mode.
  *
- * `freeze` holds `2n - 1` verbatim turns: it fills to one short of twice the
- * batch size, then freezes the oldest `n` at once, leaving `n - 1` behind. That
- * is the largest window whose growth still only moves the prefix once per `n`
- * turns. `rolling` keeps a flat `n`.
+ * `freeze` holds `2n` verbatim turns: when turn `2n` completes it freezes the
+ * oldest `n` turns at once, leaving the newest `n` behind; every `n` turns
+ * after that (`3n`, `4n`, …) freezes the next batch of `n`. The prefix
+ * therefore moves once per `n` turns. `rolling` keeps a flat `n`.
  *
  * @param options - resolved options.
  * @returns the verbatim turn capacity.
  */
 export function hotWindowCapacity(options: ResolvedIndexContextOptions): number {
   const n = options.hotWindowTurns
-  return options.mode === 'rolling' ? n : 2 * n - 1
+  return options.mode === 'rolling' ? n : 2 * n
 }
 
 /** One ordered entry of a turn's lossless raw transcript (cold ledger view). */

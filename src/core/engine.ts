@@ -355,10 +355,10 @@ export class IndexContextEngine {
   /**
    * Select the turns that auto-archive after one ingestion.
    *
-   * `freeze` (default) fills the hot window to `2n - 1`, then freezes the oldest
-   * `n` at once and leaves `n - 1` behind. That is the largest window whose
-   * growth still moves the prefix only once per `n` turns, which is what keeps a
-   * prefix KV cache warm.
+   * `freeze` (default) fills the hot window to `2n`; when turn `2n` completes
+   * (and every `n` turns after: `3n`, `4n`, …) the oldest `n` turns freeze at
+   * once and the newest `n` stay hot. The prefix therefore moves only once per
+   * `n` turns, which is what keeps a prefix KV cache warm.
    *
    * `rolling` archives the oldest turn every turn, so the window stays flat and
    * the prefix changes on every turn — cache hits drop accordingly.

@@ -71,20 +71,21 @@ describe('IndexContextRuntime: configuration and host hooks', () => {
 })
 
 describe('IndexContextRuntime: turn ingestion and freeze batches', () => {
-  it('freeze with n=2 ingests turns verbatim, freezes turns 1-2 at turn 3, and projects one append-only checkpoint', async () => {
+  it('freeze with n=2 ingests turns verbatim, freezes turns 1-2 at the end of turn 4 (2n), and projects one append-only checkpoint', async () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'freeze', hotWindowTurns: 2, indexMaxChars: 120 })
       expect(runTurn(rt, 's', 1).archivedTurnIds).toEqual([])
       expect(runTurn(rt, 's', 2).archivedTurnIds).toEqual([])
-      expect(rt.engine.hotTurns('s')).toEqual([1, 2])
+      expect(runTurn(rt, 's', 3).archivedTurnIds).toEqual([])
+      expect(rt.engine.hotTurns('s')).toEqual([1, 2, 3])
 
-      const third = runTurn(rt, 's', 3)
-      expect(third.archivedTurnIds).toEqual([1, 2])
-      expect(third.pendingCheckpointTurns).toEqual([1, 2])
-      expect(rt.engine.hotTurns('s')).toEqual([3])
+      const fourth = runTurn(rt, 's', 4)
+      expect(fourth.archivedTurnIds).toEqual([1, 2])
+      expect(fourth.pendingCheckpointTurns).toEqual([1, 2])
+      expect(rt.engine.hotTurns('s')).toEqual([3, 4])
 
-      const step = rt.beforeStep('s', { turn: 4 })
+      const step = rt.beforeStep('s', { turn: 5 })
       expect(step.checkpoint).toBeDefined()
       expect(step.checkpoint?.kind).toBe('checkpoint')
       expect(step.checkpoint?.reason).toBe('freeze')
@@ -94,7 +95,7 @@ describe('IndexContextRuntime: turn ingestion and freeze batches', () => {
       expect(step.checkpoint?.text).toContain('<turn_summary turn="2">')
       expect(step.checkpoint?.text).not.toContain('<turn_summary turn="3">')
       // Nothing pending anymore.
-      expect(rt.beforeStep('s', { turn: 4 }).checkpoint).toBeUndefined()
+      expect(rt.beforeStep('s', { turn: 5 }).checkpoint).toBeUndefined()
       expect(rt.hasPending('s')).toBe(false)
       await rt.unload()
     } finally {

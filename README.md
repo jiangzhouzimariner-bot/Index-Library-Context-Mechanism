@@ -124,10 +124,11 @@ The library deliberately has **no weight decay** and **no background re-sorting*
 
 ### Window rotation
 
-- **`freeze` (default).** The hot window holds up to **`2n - 1`** verbatim turns
-  (`n = hotWindowTurns`). Below that only appends; when it reaches `2n - 1`, the oldest
-  `n` turns freeze in one batch into Tier-1 summaries and the rest stay hot. The prefix
-  therefore changes at most once per `n` turns — that is what keeps a prefix cache warm.
+- **`freeze` (default).** The hot window holds up to **`2n`** verbatim turns
+  (`n = hotWindowTurns`). Below that only appends; when turn `2n` completes, the oldest
+  `n` turns freeze in one batch into Tier-1 summaries and the newest `n` stay hot. Every
+  `n` turns after that (`3n`, `4n`, …) freezes the next batch of `n`. The prefix
+  therefore changes only once per `n` turns — that is what keeps a prefix cache warm.
 - **`rolling`.** The oldest turn is archived every turn, keeping the window flat. Cheaper
   on tokens, but the prefix changes every turn — this necessarily causes a big drop in
   KV cache hit rate.
@@ -216,8 +217,8 @@ model-visible projected messages itself (the helper `stripTurnIndexTags` is expo
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` keeps the prefix byte-stable (`2n - 1` batch); `rolling` slides every turn (big drop in cache hits) |
-| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in `freeze` mode the window holds `2n - 1` turns and freezes the oldest `n` at once |
+| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` keeps the prefix byte-stable (`2n` batch: freeze the first `n` when turn `2n` completes); `rolling` slides every turn (big drop in cache hits) |
+| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in `freeze` mode the window holds `2n` turns and freezes the oldest `n` at the end of turn `2n` (then every `n` turns) |
 | `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary |
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
 | `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
@@ -291,7 +292,7 @@ smoke import of the built entries on Node 22 and 24.
 
 | file | invariant |
 | --- | --- |
-| `tests/engine.test.ts` | ledger immutability, `2n - 1` freeze rhythm, rolling, libraries, recall counters, snapshots, options validation |
+| `tests/engine.test.ts` | ledger immutability, `2n` freeze rhythm, rolling, libraries, recall counters, snapshots, options validation |
 | `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
 | `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback |
 | `tests/adapter.test.ts` | host-neutral runtime: turn ingestion, freeze-batch checkpoints, overflow/manual packs, tool-output guard, transient read folding, tool execution, snapshot persistence |

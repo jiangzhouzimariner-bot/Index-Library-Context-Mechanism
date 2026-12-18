@@ -109,9 +109,10 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 
 ### 窗口轮换
 
-- **`freeze`（默认）。** 热窗口原文区容量上限严格为 **`2n - 1`** 轮（`n = hotWindowTurns`）。
-  未满时只追加不改前缀；攒满 `2n - 1` 轮时一次性把最老的 `n` 轮冻结为一级摘要，其余保持原文。
-  前缀因此最多每 `n` 轮变化一次 —— 这正是前缀 KV Cache 想要的。
+- **`freeze`（默认）。** 热窗口原文区容量上限严格为 **`2n`** 轮（`n = hotWindowTurns`）。
+  未满时只追加不改前缀；第 `2n` 轮跑完后一次性把最老的 `n` 轮冻结为一级摘要，最新 `n` 轮保持原文。
+  此后每过 `n` 轮（`3n`、`4n` …）再冻结下一批 `n` 轮。
+  前缀因此每 `n` 轮才变化一次 —— 这正是前缀 KV Cache 想要的。
 - **`rolling`。** 每轮归档最旧一轮，窗口保持恒定。更省 Token，但前缀每轮都变 ——
   **必定导致 KV Cache 命中率大幅下降**。
 
@@ -187,8 +188,8 @@ engine.packLibrary('session-1')                   // 撞线压成一个库
 
 | 配置 | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- |
-| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` 保持前缀字节稳定（`2n - 1` 批量冻结）；`rolling` 逐轮滑动（缓存命中率必定大幅下降） |
-| `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；`freeze` 模式下窗口上限 `2n - 1` 轮，攒满后一次性冻结最老 `n` 轮 |
+| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` 保持前缀字节稳定（`2n` 批量冻结：第 `2n` 轮跑完时冻结前 `n` 轮）；`rolling` 逐轮滑动（缓存命中率必定大幅下降） |
+| `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；`freeze` 模式下窗口上限 `2n` 轮，第 `2n` 轮跑完时一次性冻结最老 `n` 轮（之后每 `n` 轮一批） |
 | `indexMaxChars` | 整数 ≥ 16 | `200` | 单条不可变 Tier-1 摘要的硬字符上限 |
 | `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
 | `maxSessions` | 整数 ≥ 1 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
@@ -255,7 +256,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 
 | 文件 | 守住的性质 |
 | --- | --- |
-| `tests/engine.test.ts` | 账本不可变、`2n - 1` 冻结节奏、rolling、库、回读计数、快照、选项校验 |
+| `tests/engine.test.ts` | 账本不可变、`2n` 冻结节奏、rolling、库、回读计数、快照、选项校验 |
 | `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
 | `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底 |
 | `tests/adapter.test.ts` | 宿主无关运行时：轮次摄取、冻结批次 checkpoint、溢出/手动压库、工具输出保护、瞬态回读折叠、工具执行、快照持久化 |
