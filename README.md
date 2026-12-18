@@ -41,12 +41,12 @@ and normal-sized tool calls. It **can still blow the window within a few turns**
 agent repeatedly reads very large files, dumps giant logs, or pastes huge terminal output —
 a single such turn may exceed the hot window before anything can be folded.
 
-In that regime the **freeze path is never reached**: the provider overflow fires mid-turn,
+In that regime the **scheduled pre-compaction path is never reached**: the provider overflow fires mid-turn,
 and the collision path (`handleOverflow`) adopts the unfinished turn, packs earlier turns
 into one library, keeps the interrupted turn's Tier-1 summary resident, replaces the prefix
 with one checkpoint, and returns `{ retry: true }`.
 That keeps the session alive and lossless, but the turn is split across multiple context
-windows. Freeze batches only run when `2n` turns fit inside the window (see
+windows. Scheduled pre-compaction batches only run when `2n` turns fit inside the window (see
 [Scenario comparison](#scenario-comparison--light-chat-chat-development-extreme)).
 
 **Mitigations if you hit that:**
@@ -100,8 +100,8 @@ regime changes.
 - **Light chat is one request per turn** — 100 turns = 100 requests — because it has no
   tool-call loop. **Chat, regular development and extreme keep 100 turns × 100 steps** =
   10,000 requests, one request per step.
-- **`mode: freeze`, `hotWindowTurns: 5`** (window capacity `2n = 10` turns; first freeze at
-  the end of turn 10), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
+- **scheduled pre-compaction mode (`mode: freeze`), `hotWindowTurns: 5`** (window capacity
+  `2n = 10` turns; first pre-compaction batch at the end of turn 10), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
   ≈ 1.6 KiB ≈ 0.4k tokens).
 - Per-turn content is counted as visible context tokens; assistant output stays in
   context. Archived-output read-backs (`open_library` / `get_turn_raw` /
@@ -112,7 +112,7 @@ regime changes.
 - Prefix cache hit = longest common prefix with the previous request's prompt (ideal
   prefix cache). Cost-equivalent prices cached input at 0.1× normal input and ignores
   output pricing; failed overflowing requests are not billed; a collision checkpoint is
-  ≈ 0.4k tokens and a freeze batch checkpoint ≈ 0.6k tokens.
+  ≈ 0.4k tokens and a pre-compaction batch checkpoint ≈ 0.6k tokens.
 - Traditional **conventional LLM compaction** summarizes the history into a 5k-token
   summary at overflow (the compaction call costs about one uncached 1M-token input plus the
   summary output). **No-compaction full context** stops at the first overflow.
@@ -132,7 +132,7 @@ Workloads (visible tokens per turn):
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **freeze path**: batches freeze at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **1 compaction** (turn 100) |
+| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **1 compaction** (turn 100) |
 | what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
 | peak / average prompt | **112k / 84k** | 992k / 496k |
 | cumulative input | **8.36M** | 50.61M |
@@ -150,7 +150,7 @@ No-compaction full context: overflows at turn 100 (99 requests done; 49.6M cumul
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **freeze path**: batches freeze at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **4 compactions** |
+| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **4 compactions** |
 | what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
 | peak / average prompt | 430k / 315k | 1.00M / 501k |
 | cumulative input | **3.15B** | 5.02B |
@@ -168,7 +168,7 @@ No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~2.05M > 1M, freeze is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
+| operating path / count | **collision path**: ten turns need ~2.05M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
 | what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 1.00M / 519k | 1.00M / 509k |
 | cumulative input | 5.19B | 5.12B |
@@ -186,7 +186,7 @@ No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~6.05M > 1M; freeze batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
+| operating path / count | **collision path**: ten turns need ~6.05M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
 | what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 999k / 523k | 997k / 509k |
 | cumulative input | 5.23B | 5.17B |
@@ -205,26 +205,26 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 - **Vs conventional LLM compaction.** Light chat, at one request per turn, cuts cumulative
   input by 83.5% (8.36M vs 50.61M) and cost-equivalent by 62.7% (2.56M vs 6.86M). Chat
   cuts both by 37% (3.15B vs 5.02B; 322M vs 509M). In regular development and extreme the
-  mechanism runs on the collision path before freeze can trigger; cumulative input is close
+  mechanism runs on the collision path before scheduled pre-compaction can trigger; cumulative input is close
   to LLM compaction (5.19B vs 5.12B; 5.23B vs 5.17B), but uncached prefill is 22% / 30%
   lower, the hit rate is 0.3 / 1.0 points higher, and no LLM summary calls are made
   (saving 30M / 80M summary input tokens).
-- **Why light chat's hit rate is lower.** With one request per turn, a freeze batch's
+- **Why light chat's hit rate is lower.** With one request per turn, a pre-compaction batch's
   rewrite near the front of the prompt is not amortized over 100 requests, so the hit rate
   is 77.1% against 96.1%. In the per-step workloads the same rewrite is amortized and the
   hit rate stays at 99.76% / 99.10% / 97.85%. Cumulative input and cost-equivalent are the
   numbers that decide the bill.
-- **Across scenarios (same mechanism).** Freeze needs `2n` turns to fit inside the window:
+- **Across scenarios (same mechanism).** Scheduled pre-compaction needs `2n` turns to fit inside the window:
   with `n = 5` that means a net growth of ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Light
   chat (10k) and chat (40k) qualify; regular development (~205k) and extreme (~605k) do not,
-  so they run 22 / 70 zero-LLM collisions instead of 18 / 0 freeze batches. The overflow
+  so they run 22 / 70 zero-LLM collisions instead of 18 / 0 pre-compaction batches. The overflow
   regimes sit at similar cumulative input because the "fill to ~1M, then reset" sawtooth
   averages ≈ `C/2`; what changes across scenarios is uncached prefill (7.6M → 46.9M →
   112.6M), hit rate (99.76% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output
   (2M → 10M → 30M), and cost-equivalent (322M → 561M → 624M vs 509M → 566M → 661M for LLM
   compaction).
 - **Tuning `n`:** with `hotWindowTurns: 1` (capacity 2 turns), regular development also
-  stays on the freeze path in this model (0 overflows, 4.01B cumulative input, ~446M
+  stays on the scheduled pre-compaction path in this model (0 overflows, 4.01B cumulative input, ~446M
   cost-equivalent).
 - **Longer horizon (1,000 turns, light chat).** Still zero overflows: 139.9M cumulative
   input and 32.0M cost-equivalent, against 511.0M and 69.1M for conventional compaction.
@@ -255,7 +255,7 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   DIAGRAM SLOT 2 — lifecycle flow diagram.
   Intended file: docs/flow.svg
   Suggested content: step loop (pre-step fold + flush → model → tools + output guard →
-  turn end), window rotation at turn 2n (append-only freeze), and the overflow collision
+  turn end), window rotation at turn 2n (append-only pre-compaction), and the overflow collision
   path (adopt → earlier turns packed into one library, interrupted turn's summary kept
   resident → replace prefix → retry).
   When the file is ready, replace the placeholder line below with:
@@ -271,7 +271,7 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   without a `turn/end` gets a fallback summary ending in
   `(turn was interrupted before it finished)`). The **first token** of a summary is written by code, not
   the model: when this turn read back older turns through `get_turn_raw`, the summary
-  starts with `[回读: Turn 3, Turn 12]`. Once frozen into the prefix a Tier-1 summary is
+  starts with `[回读: Turn 3, Turn 12]`. Once it enters the resident prefix a Tier-1 summary is
   never edited, reworded, reordered, or annotated with a changing score.
 - **Tier-2 — library (no parent).** A named grouping of a contiguous Tier-1 range: every member
   summary is kept verbatim, and the library name is a deterministic concatenation of the
@@ -299,7 +299,7 @@ The resident checkpoint has one fixed order. Nothing before the summaries may va
 
 There is **no** `archived turns: N`, no `range`, no `updated_at`, and no `[weight N]`
 anywhere in the prefix. The consequence is a hard invariant the suite locks by test:
-within a freeze run, the immutable region of batch `k + 1` **starts byte-for-byte with
+within a pre-compaction run, the immutable region of batch `k + 1` **starts byte-for-byte with
 batch `k`** (`nextPrefix.startsWith(prevPrefix) === true`).
 
 ### Mechanical emergence — recall counts never pollute the prefix
@@ -320,13 +320,16 @@ The library deliberately has **no weight decay** and **no background re-sorting*
 
 ### Window rotation
 
-- **`freeze` (default).** The hot window holds up to **`2n`** verbatim turns
-  (`n = hotWindowTurns`). Below that only appends; when turn `2n` completes, the oldest
-  `n` turns freeze in one batch into Tier-1 summaries and the newest `n` stay hot. Every
-  `n` turns after that (`3n`, `4n`, …) freezes the next batch of `n`. The prefix
-  therefore changes only once per `n` turns — that is what keeps a prefix cache warm.
-  Freeze batches are reached only if `2n` turns fit inside the window before any overflow;
-  otherwise the collision path below is what runs (see the scenario comparison).
+- **Scheduled pre-compaction (`mode: 'freeze'`, the default).** The hot window holds up
+  to **`2n`** verbatim turns (`n = hotWindowTurns`). Below that only appends; when turn
+  `2n` completes, the oldest `n` turns are **pre-compacted** into Tier-1 summaries in one
+  batch and the newest `n` stay hot. Every `n` turns after that (`3n`, `4n`, …) pre-compacts
+  the next batch of `n`. This is the rotation that gives the mode its name: it rotates
+  which verbatim turns are *scheduled* to be pre-compacted next, and the batch is exactly
+  those full turns. The prefix therefore changes only once per `n` turns — that is what
+  keeps a prefix cache warm. Scheduled batches are reached only if `2n` turns fit inside the
+  window before any overflow; otherwise the collision path below is what runs (see the
+  scenario comparison).
 - **`rolling`.** The oldest turn is archived every turn, keeping the window flat. Cheaper
   on tokens, but the prefix changes every turn — this necessarily causes a big drop in
   KV cache hit rate.
@@ -346,8 +349,8 @@ signal (context-window overflow or a manual compact request) triggers a collisio
    existing Tier-2 library, is merged sideways into **one** library; the library name is
    ranked by the disk `recall_count` counters and no summary text is rewritten by an LLM.
    The interrupted open turn's summary is **not** folded into this library.
-2. **Raw → index.** Earlier hot turns still injected are frozen into Tier-1 summaries and
-   folded into that library. The interrupted open turn is frozen too, but its Tier-1
+2. **Raw → index.** Earlier hot turns still injected are pre-compacted into Tier-1
+   summaries and folded into that library. The interrupted open turn is pre-compacted too, but its Tier-1
    summary stays **resident** in the checkpoint's `<immutable_turn_summaries>` (its fallback
    summary carries `(turn was interrupted before it finished)`), so the retried request can
    continue that turn. If there is no open turn (or it recorded nothing), the checkpoint is
@@ -355,13 +358,13 @@ signal (context-window overflow or a manual compact request) triggers a collisio
 3. **Replacement.** Every earlier checkpoint node plus the archived turn nodes (the whole
    archived surface prefix, including the interrupted turn's raw nodes) are replaced by
    **one** merged checkpoint carrying the library block and, when present, the resident
-   interrupted-turn summary (`replaceAllArchived: true`). A regular freeze batch still never
+   interrupted-turn summary (`replaceAllArchived: true`). A scheduled pre-compaction batch still never
    rewrites an earlier checkpoint — only a collision folds stale nodes away, so `open_library`
    never sees a merged-away library id. The interrupted turn's raw record stays in the cold
    ledger and is pageable with `get_turn_raw`.
 4. **Retry.** On overflow the result says `retry: true` so the host retries the request.
 5. **Unfinished turn at overflow.** An unfinished turn still open when the overflow is
-   reported is covered by steps 0–3: it is adopted as `partial`, frozen into a Tier-1
+   reported is covered by steps 0–3: it is adopted as `partial`, pre-compacted into a Tier-1
    summary (its fallback summary carries `(turn was interrupted before it finished)`), and
    kept resident in the checkpoint while earlier turns go into the library.
 
@@ -396,7 +399,7 @@ signal (context-window overflow or a manual compact request) triggers a collisio
 import { IndexContextEngine } from 'index-library-context/core'
 
 const engine = new IndexContextEngine({ mode: 'freeze', hotWindowTurns: 4, indexMaxChars: 200 })
-engine.ingestTurn('session-1', rawTurnRecord)     // cold ledger + auto freeze policy
+engine.ingestTurn('session-1', rawTurnRecord)     // cold ledger + scheduled pre-compaction
 engine.renderCheckpoint('session-1')              // byte-locked checkpoint text
 engine.openLibrary('session-1', { libraryId })    // Tier-2 expansion
 engine.getTurnRaw('session-1', 3, { offset: 1 })  // lossless raw read (bumps recall_count)
@@ -413,10 +416,10 @@ touching a host surface:
 | --- | --- |
 | `ingestEvent(sessionId, event)` | feed normalized `turn/start`, `user/message`, `tool/call`, `tool/result`, `assistant/message`, `turn/end`; `turn/end` ingests the raw turn and applies window rotation |
 | `guardToolOutput(sessionId, { toolName, callId, text })` | archive an oversized tool output to disk and return the compact placeholder |
-| `beforeStep(sessionId, { turn, readResults? })` | fold earlier transient read results and project any pending freeze batch |
+| `beforeStep(sessionId, { turn, readResults? })` | fold earlier transient read results and project any pending pre-compaction batch |
 | `handleOverflow(sessionId, logEvents?)` | adopt missed/interrupted turns, pack earlier turns into one library, keep the interrupted turn's summary resident, return `{ retry, checkpoint }` |
 | `compactNow(sessionId, logEvents?)` | explicit manual pack (e.g. `/compact`) |
-| `flushPending(sessionId)` | the append-only checkpoint for the pending freeze batch |
+| `flushPending(sessionId)` | the append-only checkpoint for the pending pre-compaction batch |
 | `tools()` | the three host-neutral retrieval tool definitions (JSON Schema parameters + `execute`) |
 | `systemPromptText()` | grounding rule + `<turn_index>` contract |
 | `flushSession` / `disposeSession` / `unload()` | snapshot persistence and memory cleanup |
@@ -439,8 +442,8 @@ model-visible projected messages itself (the helper `stripTurnIndexTags` is expo
 
 | key | type | default | meaning |
 | --- | --- | --- | --- |
-| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` keeps the prefix byte-stable (`2n` batch: freeze the first `n` when turn `2n` completes); `rolling` slides every turn (big drop in cache hits) |
-| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in `freeze` mode the window holds `2n` turns and freezes the oldest `n` at the end of turn `2n` (then every `n` turns) |
+| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` is **scheduled pre-compaction**: the prefix stays byte-stable because the oldest `n` turns are pre-compacted in one batch when turn `2n` completes (then every `n` turns); `rolling` slides every turn (big drop in cache hits) |
+| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in scheduled pre-compaction mode the window holds `2n` turns and pre-compacts the oldest `n` at the end of turn `2n` (then every `n` turns) |
 | `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary |
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
 | `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
@@ -514,10 +517,10 @@ smoke import of the built entries on Node 22 and 24.
 
 | file | invariant |
 | --- | --- |
-| `tests/engine.test.ts` | ledger immutability, `2n` freeze rhythm, rolling, libraries, recall counters, snapshots, options validation |
+| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, options validation |
 | `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
 | `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback |
-| `tests/adapter.test.ts` | host-neutral runtime: turn ingestion, freeze-batch checkpoints, overflow/manual packs, tool-output guard, transient read folding, tool execution, snapshot persistence |
+| `tests/adapter.test.ts` | host-neutral runtime: turn ingestion, pre-compaction batch checkpoints, overflow/manual packs, tool-output guard, transient read folding, tool execution, snapshot persistence |
 
 ## Design notes
 
