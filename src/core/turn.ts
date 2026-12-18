@@ -1,7 +1,7 @@
 /**
  * Pure turn ingestion and raw-ledger helpers.
  *
- * @module dsh-plugin-index-context/core/turn
+ * @module index-library-context/core/turn
  */
 import type { RawTranscriptEntry, RawTurnRecord } from './types.js'
 
@@ -65,9 +65,9 @@ export function finalizeRawTurn(builder: RawTurnBuilder): RawTurnRecord {
 /**
  * One normalized event fact the pure reducer needs.
  *
- * The adapter converts dsh `SessionEvent`s into this shape so `src/core` never
- * imports a dsh runtime type, while live ingestion and log rebuilds share the
- * exact same semantics.
+ * A host adapter converts its own session events into this shape so `src/core`
+ * never imports a harness runtime type, while live ingestion and log rebuilds
+ * share the exact same semantics.
  */
 export interface TurnEventInput {
   readonly type: 'turn/start' | 'turn/end' | 'user/message' | 'assistant/message' | 'tool/call' | 'tool/result'

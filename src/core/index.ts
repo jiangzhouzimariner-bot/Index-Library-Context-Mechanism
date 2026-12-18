@@ -1,7 +1,7 @@
 /**
  * Public entry of the Cordis-free two-tier indexed context core.
  *
- * @module dsh-plugin-index-context/core
+ * @module index-library-context/core
  */
 export * from './types.js'
 export * from './summarizer.js'

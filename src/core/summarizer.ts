@@ -5,7 +5,7 @@
  * model writes at the end of its final reply. The deterministic structured
  * extractor is a silent fallback used only when the tag is missing.
  *
- * @module dsh-plugin-index-context/core/summarizer
+ * @module index-library-context/core/summarizer
  */
 import type { RawTurnRecord } from './types.js'
 
@@ -156,7 +156,12 @@ function generateSummaryBody(
 
 /** Make sure summary text cannot terminate the checkpoint tag that carries it. */
 export function sanitizeSummaryBody(text: string): string {
-  return text.replace(/<\/turn_summary/gi, '<\\/turn_summary')
+  return text
+    .replace(/<\/turn_summary/gi, '<\\/turn_summary')
+    .replace(/<\/immutable_turn_summaries>/gi, '<\\/immutable_turn_summaries>')
+    .replace(/<\/index_context_checkpoint>/gi, '<\\/index_context_checkpoint>')
+    .replace(/<\/library_index>/gi, '<\\/library_index>')
+    .replace(/<\/library_note>/gi, '<\\/library_note>')
 }
 
 /**

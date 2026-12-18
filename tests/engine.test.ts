@@ -19,6 +19,7 @@ describe('IndexContextEngine: option resolution', () => {
     expect(resolved.hotWindowTurns).toBe(4)
     expect(resolved.indexMaxChars).toBe(200)
     expect(resolved.toolOutputMaxBytes).toBe(2048)
+    expect(resolved.maxSessions).toBe(32)
   })
 
   it('rejects invalid mode and out-of-range numbers', () => {
@@ -26,6 +27,7 @@ describe('IndexContextEngine: option resolution', () => {
     expect(() => resolveIndexContextOptions({ hotWindowTurns: 0 })).toThrow(/hotWindowTurns/)
     expect(() => resolveIndexContextOptions({ indexMaxChars: 4 })).toThrow(/indexMaxChars/)
     expect(() => resolveIndexContextOptions({ toolOutputMaxBytes: 10 })).toThrow(/toolOutputMaxBytes/)
+    expect(() => resolveIndexContextOptions({ maxSessions: 0 })).toThrow(/maxSessions/)
   })
 
   it('freeze capacity is exactly 2n - 1; rolling is n', () => {
@@ -419,6 +421,31 @@ describe('IndexContextEngine: tool output truncation to disk and archive reads',
 })
 
 describe('IndexContextEngine: snapshot persistence', () => {
+  it('writes compact snapshots: no transcript copy and no redundant frozenTag', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 80 }, root)
+      engine.ingestTurn('s', makeRawTurn(1, {
+        userText: 'request one',
+        toolCalls: [{ callId: 'c1', name: 'read', arguments: '{}' }],
+        toolResults: [{ callId: 'c1', name: 'read', text: 'payload', isError: false }],
+        finalAssistantText: 'one <turn_index>idx one</turn_index>',
+      }))
+      engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: 'two <turn_index>idx two</turn_index>' }))
+      const snapshot = engine.snapshotSession('s')
+      expect(snapshot).toBeDefined()
+      expect(snapshot?.turns.every(turn => (turn.transcript ?? []).length === 0)).toBe(true)
+      expect(snapshot?.summaries.every(summary => !('frozenTag' in summary))).toBe(true)
+      // Restoring re-derives the tag and keeps everything renderable.
+      const restored = newEngine({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 80 }, root)
+      expect(restored.restoreSession(JSON.parse(JSON.stringify(snapshot)))).toBe(true)
+      expect(restored.renderCheckpoint('s')).toBe(engine.renderCheckpoint('s'))
+      expect(restored.getTurnRaw('s', 1, { offset: 1, limit: 50 })?.text).toContain('request one')
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
   it('round-trips a session snapshot through JSON and never overwrites existing state', () => {
     const root = makeTempDir()
     try {
@@ -443,6 +470,34 @@ describe('IndexContextEngine: snapshot persistence', () => {
       expect(restored.restoreSession(null)).toBe(false)
       expect(restored.restoreSession({ version: 2 })).toBe(false)
       expect(restored.restoreSession({ version: 1, sessionId: 'x', turns: 'no', hot: [], summaries: [] })).toBe(false)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})
+
+describe('IndexContextEngine: session memory cap', () => {
+  it('evicts the oldest session past maxSessions and hands its compact snapshot to the listener', () => {
+    const root = makeTempDir()
+    try {
+      const evicted: unknown[] = []
+      const engine = new IndexContextEngine({ maxSessions: 2 }, new ToolOutputArchive(root), snapshot => { evicted.push(snapshot) })
+      for (const id of ['a', 'b', 'c']) {
+        engine.ingestTurn(id, makeRawTurn(1, { sessionId: id, finalAssistantText: `x <turn_index>${id} summary</turn_index>` }))
+      }
+      expect(engine.hasSession('a')).toBe(false)
+      expect(engine.hasSession('b')).toBe(true)
+      expect(engine.hasSession('c')).toBe(true)
+      expect(evicted.map(item => (item as { sessionId: string }).sessionId)).toEqual(['a'])
+      // The evicted snapshot can still be restored into a fresh engine.
+      const restored = newEngine({ maxSessions: 2 }, root)
+      expect(restored.restoreSession(JSON.parse(JSON.stringify(evicted[0])))).toBe(true)
+      expect(restored.summaryOf('a', 1)?.text).toBe('a summary')
+      // Explicit eviction follows the same path.
+      expect(engine.evictSession('b')).toBe(true)
+      expect(engine.hasSession('b')).toBe(false)
+      expect(engine.evictSession('b')).toBe(false)
+      expect(evicted).toHaveLength(2)
     } finally {
       cleanupTempDir(root)
     }

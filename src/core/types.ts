@@ -1,5 +1,5 @@
 /**
- * Pure, Cordis-free type vocabulary for the two-tier indexed context engine.
+ * Pure, harness-free type vocabulary for the two-tier indexed context engine.
  *
  * The two tiers are fixed and must never be inverted:
  * - **Tier-1** is a single-turn summary. It is generated once, is read-only, and
@@ -7,10 +7,10 @@
  * - **Tier-2** is a library: a high-density, name-carrying digest of many Tier-1
  *   summaries. It has **no parent directory** — libraries only merge sideways.
  *
- * Nothing in `src/core` imports `@deepseek-ai/cordis` or any dsh runtime
- * package, so the engine can be unit tested on its own and ported later.
+ * Nothing in `src/core` imports Cordis or any harness runtime package, so the
+ * engine can be unit tested on its own and embedded in any host.
  *
- * @module dsh-plugin-index-context/core/types
+ * @module index-library-context/core/types
  */
 
 /** Archival rhythm: `freeze` batches to protect the KV prefix; `rolling` slides every turn. */
@@ -33,6 +33,13 @@ export interface IndexContextOptions {
   indexMaxChars?: number
   /** Tool outputs whose UTF-8 size exceeds this many bytes are archived to disk. Defaults to 2048 (2 KiB). */
   toolOutputMaxBytes?: number
+  /**
+   * Upper bound on session states kept in memory at once. When a new session
+   * would exceed it, the earliest-created session is evicted and its compact
+   * snapshot is handed to the eviction listener so it can be persisted.
+   * Defaults to 32.
+   */
+  maxSessions?: number
 }
 
 /** Validated, fully defaulted engine options. */
@@ -41,11 +48,13 @@ export interface ResolvedIndexContextOptions {
   readonly hotWindowTurns: number
   readonly indexMaxChars: number
   readonly toolOutputMaxBytes: number
+  readonly maxSessions: number
 }
 
 export const DEFAULT_TOOL_OUTPUT_MAX_BYTES = 2048
 export const DEFAULT_HOT_WINDOW_TURNS = 4
 export const DEFAULT_INDEX_MAX_CHARS = 200
+export const DEFAULT_MAX_SESSIONS = 32
 
 /**
  * Resolve and validate engine options.
@@ -61,14 +70,17 @@ export function resolveIndexContextOptions(options: IndexContextOptions = {}): R
   const hotWindowTurns = options.hotWindowTurns ?? DEFAULT_HOT_WINDOW_TURNS
   const indexMaxChars = options.indexMaxChars ?? DEFAULT_INDEX_MAX_CHARS
   const toolOutputMaxBytes = options.toolOutputMaxBytes ?? DEFAULT_TOOL_OUTPUT_MAX_BYTES
+  const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS
   assertIntegerRange('hotWindowTurns', hotWindowTurns, 1, 10_000)
   assertIntegerRange('indexMaxChars', indexMaxChars, 16, 100_000)
   assertIntegerRange('toolOutputMaxBytes', toolOutputMaxBytes, 256, 100_000_000)
+  assertIntegerRange('maxSessions', maxSessions, 1, 100_000)
   return Object.freeze({
     mode,
     hotWindowTurns,
     indexMaxChars,
     toolOutputMaxBytes,
+    maxSessions,
   })
 }
 

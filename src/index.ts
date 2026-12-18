@@ -1,15 +1,30 @@
 /**
- * Package entry: the Cordis plugin (`name`, `inject`, `Config`, `apply`).
+ * Package entry: the host-agnostic two-tier indexed context library.
  *
- * @module dsh-plugin-index-context
+ * - `./core` — pure engine (ledger, Tier-1 summaries, Tier-2 libraries, views,
+ *   archive, prompt text); zero harness dependencies.
+ * - `./adapter` — host-neutral adapter runtime (normalized turn events, tool
+ *   output guard, transient read folding, pending freeze batch, collision
+ *   packs, the three retrieval tools) plus the `SurfaceInstruction` contract a
+ *   host applies to its own surface.
+ *
+ * @module index-library-context
  */
-export { name, inject, Config, apply } from './plugin/index.js'
-export type { IndexContextConfig } from './plugin/index.js'
-export { TOOL_OUTPUT_MAX_BYTES } from './plugin/config.js'
-export { IndexContextEngine } from './core/engine.js'
-export { ToolOutputArchive } from './core/archive.js'
-export { IndexContextCompactionEngine } from './plugin/compaction.js'
-export { createIndexContextTools } from './plugin/tools.js'
-export { foldTransientReads, FOLDED_PREFIX } from './plugin/folding.js'
-export { createStripTurnIndexProjection, STRIP_RECORD_TYPE } from './plugin/projection.js'
+export { IndexContextRuntime, resolveRuntimeConfig, defaultDataDir, SNAPSHOT_NAME, MAX_READ_LINES, DEFAULT_READ_LINES, DEFAULT_ARCHIVE_LINES, assistantTextHasTurnIndex } from './adapter/runtime.js'
+export type {
+  AdapterToolResult,
+  AdapterToolSpec,
+  AdapterTurnEvent,
+  BeforeStepResult,
+  CheckpointInstruction,
+  FoldReadInstruction,
+  IndexContextHost,
+  IndexContextRuntimeConfig,
+  JsonSchemaProperty,
+  PackResult,
+  ReadResultRef,
+  ResolvedRuntimeConfig,
+  SurfaceInstruction,
+  TurnEventResult,
+} from './adapter/types.js'
 export * from './core/index.js'

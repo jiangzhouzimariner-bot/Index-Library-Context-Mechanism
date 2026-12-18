@@ -10,17 +10,20 @@
  *   A library has no parent; libraries only merge sideways.
  * - **Active hot window**: the most recent turns, kept verbatim.
  * - **Disk recall metadata**: a per-turn `recall_count` that never appears in the
- *   resident prefix; it only ranks tool output and guides a library pack.
+ *   resident prefix; it only ranks tool output and feeds the deterministic library
+ *   name, and is snapshotted as ignorable metadata when a library is packed.
  *
  * Two rules keep the KV-cache prefix intact:
  * 1. the resident text for a given archive state is a pure function of the frozen
  *    summaries and libraries, so batch `k + 1` always starts with batch `k`;
  * 2. recall counters never reach that text.
  *
- * It never imports Cordis or a dsh runtime package.
+ * It never imports Cordis or any host runtime package.
  *
- * @module dsh-plugin-index-context/core/engine
+ * @module index-library-context/core/engine
  */
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { ToolOutputArchive } from './archive.js'
 import {
   extractKeywords,
@@ -34,6 +37,7 @@ import { paginateLines, renderRawTurnText } from './turn.js'
 import {
   DEFAULT_HOT_WINDOW_TURNS,
   DEFAULT_INDEX_MAX_CHARS,
+  DEFAULT_MAX_SESSIONS,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   hotWindowCapacity,
   resolveIndexContextOptions,
@@ -76,11 +80,14 @@ export interface SerializedIndexSession {
   readonly sessionId: string
   readonly turns: readonly RawTurnRecord[]
   readonly hot: readonly number[]
-  readonly summaries: readonly FrozenSummaryRecord[]
+  readonly summaries: readonly SerializedFrozenSummary[]
   readonly libraries: readonly LibraryRecord[]
   readonly recall: readonly { readonly turnId: number; readonly count: number }[]
   readonly nextTurnId: number
 }
+
+/** Compact persisted form of a frozen summary: `frozenTag` is re-derived on restore. */
+export type SerializedFrozenSummary = Omit<FrozenSummaryRecord, 'frozenTag'>
 
 /** Internal frozen Tier-1 summary record. */
 export interface FrozenSummaryRecord {
@@ -164,6 +171,9 @@ export interface PackOutcome {
   readonly weights: string
 }
 
+/** Called with the compact snapshot of a session before it is evicted from memory. */
+export type SessionEvictionListener = (snapshot: SerializedIndexSession) => void
+
 /**
  * Session-isolated two-tier indexed context engine.
  */
@@ -171,21 +181,25 @@ export class IndexContextEngine {
   readonly options: ResolvedIndexContextOptions
   readonly archive: ToolOutputArchive
   private readonly sessions = new Map<string, MutableSessionState>()
+  private readonly onEvict?: SessionEvictionListener
   private transientOrdinal = 0
 
   /**
    * @param options - partial engine options; unspecified values take their defaults.
-   * @param archive - tool-output archive; a default one rooted under the dsh home is used when omitted.
+   * @param archive - tool-output archive; a default one rooted under the data home is used when omitted.
+   * @param onEvict - optional listener that receives the snapshot of a session evicted by `maxSessions`.
    */
-  constructor(options: IndexContextOptions = {}, archive?: ToolOutputArchive) {
+  constructor(options: IndexContextOptions = {}, archive?: ToolOutputArchive, onEvict?: SessionEvictionListener) {
     this.options = resolveIndexContextOptions(options)
     this.archive = archive ?? new ToolOutputArchive(defaultArchiveRoot())
+    this.onEvict = onEvict
   }
 
-  /** Create or return one session's state. */
+  /** Create or return one session's state, evicting the oldest session when the cap is reached. */
   private state(sessionId: string): MutableSessionState {
     let state = this.sessions.get(sessionId)
     if (state === undefined) {
+      this.evictForNewSession(sessionId)
       state = {
         sessionId,
         turns: new Map(),
@@ -202,6 +216,44 @@ export class IndexContextEngine {
       this.sessions.set(sessionId, state)
     }
     return state
+  }
+
+  /** Evict earliest-created sessions until a new one fits under `maxSessions`. */
+  private evictForNewSession(incomingId: string): void {
+    while (this.sessions.size >= this.options.maxSessions) {
+      const oldest = this.sessions.keys().next().value as string | undefined
+      if (oldest === undefined || oldest === incomingId) break
+      const snapshot = this.snapshotSession(oldest)
+      this.sessions.delete(oldest)
+      if (snapshot !== undefined) {
+        try {
+          this.onEvict?.(snapshot)
+        } catch {
+          // An eviction listener failure must not break session creation.
+        }
+      }
+    }
+  }
+
+  /**
+   * Drop one session's in-memory state, handing its snapshot to the eviction
+   * listener when one was supplied. The caller is responsible for any disk
+   * persistence.
+   * @param sessionId - owning session.
+   * @returns true when a session was present and removed.
+   */
+  evictSession(sessionId: string): boolean {
+    if (!this.sessions.has(sessionId)) return false
+    const snapshot = this.snapshotSession(sessionId)
+    this.sessions.delete(sessionId)
+    if (snapshot !== undefined) {
+      try {
+        this.onEvict?.(snapshot)
+      } catch {
+        // Ignore listener failures.
+      }
+    }
+    return true
   }
 
   /** List known session ids. */
@@ -409,7 +461,8 @@ export class IndexContextEngine {
    * Open one Tier-2 library, or list the libraries when no id is given.
    *
    * The result is a read-side view: it may rank by recall, because it is a tool
-   * result, not the resident prefix.
+   * result, not the resident prefix. Expanding a library does not bump recall
+   * counters — only an actual `get_turn_raw` read counts as a read-back.
    * @param sessionId - owning session.
    * @param query - optional `libraryId`.
    * @returns rendered library text plus the matched turn ids.
@@ -526,11 +579,12 @@ export class IndexContextEngine {
   }
 
   /**
-   * Render the weight summary a pack prompt carries.
+   * Render the recall-weight snapshot recorded when a library is packed.
    *
-   * The pack is the one moment recall counts are allowed to influence content:
-   * the backend hands this text to the model so high-recall turns keep fidelity.
-   * It is never part of the resident prefix.
+   * The pack is a deterministic, zero-LLM merge: Tier-1 summaries are kept
+   * verbatim and the library name is ranked by recall counts. This weight line
+   * is stored as ignorable pack metadata (never part of the resident prefix and
+   * never sent to a model).
    * @param sessionId - owning session.
    * @returns the weight line, or an empty string when nothing was recalled.
    */
@@ -774,9 +828,9 @@ export class IndexContextEngine {
     return {
       version: 2,
       sessionId,
-      turns: [...state.turns.values()].sort((a, b) => a.turnId - b.turnId),
+      turns: [...state.turns.values()].sort((a, b) => a.turnId - b.turnId).map(compactTurnForSnapshot),
       hot: [...state.hot],
-      summaries: [...state.summaries.values()].sort((a, b) => a.turnId - b.turnId),
+      summaries: [...state.summaries.values()].sort((a, b) => a.turnId - b.turnId).map(compactSummaryForSnapshot),
       libraries: state.libraries.map(library => ({ ...library })),
       recall: [...state.recall.entries()].map(([turnId, count]) => ({ turnId, count })),
       nextTurnId: state.nextTurnId,
@@ -805,13 +859,18 @@ export class IndexContextEngine {
     if (!Array.isArray(raw.turns) || !Array.isArray(raw.hot) || !Array.isArray(raw.summaries)) return false
     if (this.sessions.has(raw.sessionId)) return false
     const state = this.state(raw.sessionId)
-    const rawSummaries = raw.summaries as Array<Partial<FrozenSummaryRecord>>
+    const rawSummaries = raw.summaries as Array<Partial<SerializedFrozenSummary>>
     for (const candidate of raw.turns as RawTurnRecord[]) {
       if (typeof candidate !== 'object' || candidate === null || !Number.isSafeInteger(candidate.turnId) || candidate.turnId <= 0) continue
-      state.turns.set(candidate.turnId, candidate)
-      if (!rawSummaries.some(summary => summary?.turnId === candidate.turnId)) {
-        const summary = generateTurnSummary(candidate, this.options.indexMaxChars)
-        state.pending.set(candidate.turnId, { text: summary.text, source: summary.source })
+      // Compact snapshots omit the redundant `transcript` copy; older snapshots
+      // may still carry it. Either way the record is usable for paging.
+      const turn: RawTurnRecord = Array.isArray(candidate.transcript)
+        ? candidate
+        : { ...candidate, transcript: [] }
+      state.turns.set(turn.turnId, turn)
+      if (!rawSummaries.some(summary => summary?.turnId === turn.turnId)) {
+        const summary = generateTurnSummary(turn, this.options.indexMaxChars)
+        state.pending.set(turn.turnId, { text: summary.text, source: summary.source })
       }
     }
     state.hot.splice(0, state.hot.length, ...(raw.hot as number[]).filter(id => Number.isSafeInteger(id) && state.turns.has(id)))
@@ -984,16 +1043,41 @@ function buildPreviewLocal(text: string, headBytes: number, tailBytes: number): 
   return { head: headChars.join(''), tail: tailChars.join('') }
 }
 
-/** Default archive root: `DSH_HOME` (or `~/.dsh`) `index-context/archive`. */
+/** Default archive root: `$INDEX_CONTEXT_HOME/archive` or `~/.index-context/archive`. */
 function defaultArchiveRoot(): string {
-  const home = process.env.DSH_HOME
-  if (home !== undefined && home.length > 0) return `${home}/plugins/index-context`
-  const osHome = process.env.USERPROFILE ?? process.env.HOME ?? process.cwd()
-  return `${osHome}/.dsh/plugins/index-context`
+  const home = process.env.INDEX_CONTEXT_HOME
+  if (home !== undefined && home.length > 0) return join(home, 'archive')
+  return join(homedir(), '.index-context', 'archive')
 }
 
 export {
   DEFAULT_HOT_WINDOW_TURNS,
   DEFAULT_INDEX_MAX_CHARS,
+  DEFAULT_MAX_SESSIONS,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+}
+
+/**
+ * Compact a raw turn for persistence: `transcript` duplicates the ordered
+ * user/tool/assistant fields already stored and is rebuilt implicitly by the
+ * renderer, so it is dropped to shrink the snapshot file.
+ */
+function compactTurnForSnapshot(turn: RawTurnRecord): RawTurnRecord {
+  return { ...turn, transcript: [] }
+}
+
+/**
+ * Compact a frozen summary for persistence: `frozenTag` is a pure function of
+ * `turnId` + `text` and is re-rendered on restore.
+ */
+function compactSummaryForSnapshot(record: FrozenSummaryRecord): SerializedFrozenSummary {
+  return {
+    turnId: record.turnId,
+    text: record.text,
+    source: record.source,
+    tools: record.tools,
+    keywords: record.keywords,
+    chars: record.chars,
+    recalledTurnIds: record.recalledTurnIds,
+  }
 }

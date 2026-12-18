@@ -2,7 +2,7 @@
  * Prompts injected through `ctx.systemPrompt`: the strict grounding rule and
  * the model-authored `<turn_index>` output contract.
  *
- * @module dsh-plugin-index-context/core/prompt
+ * @module index-library-context/core/prompt
  */
 import { TURN_INDEX_CLOSE, TURN_INDEX_OPEN } from './summarizer.js'
 

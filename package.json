@@ -1,7 +1,7 @@
 {
-  "name": "dsh-plugin-index-context",
+  "name": "index-library-context",
   "version": "0.1.0",
-  "description": "A cache-stable long-term precise memory mechanism: KV cache stays stable, your agent almost never forgets, and not a single raw turn is lost — accurate recall without any vector DB.",
+  "description": "Host-agnostic two-tier lossless index library: byte-locked KV-cache-stable context, immutable Tier-1 turn summaries, sideways-merged Tier-2 libraries, and a lossless cold ledger with ephemeral retrieval tools.",
   "license": "Apache-2.0",
   "author": "jiangzhouzimariner-bot",
   "repository": {
@@ -24,11 +24,14 @@
       "types": "./lib/core/index.d.ts",
       "default": "./lib/core/index.js"
     },
+    "./adapter": {
+      "types": "./lib/adapter/index.d.ts",
+      "default": "./lib/adapter/index.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
     "lib",
-    "cordis.patch.yml",
     "docs",
     "README.md",
     "README.zh-CN.md",
@@ -36,18 +39,15 @@
     "NOTICE"
   ],
   "keywords": [
-    "dsh-plugin",
-    "deepseek-harness",
-    "deepseek",
-    "dsh",
-    "cordis",
-    "cordis-plugin",
     "context",
     "compaction",
     "kv-cache",
     "indexed-context",
     "ephemeral",
-    "llm"
+    "llm",
+    "agent",
+    "memory",
+    "llm-context"
   ],
   "engines": {
     "node": ">=20"
@@ -60,46 +60,7 @@
     "prepare": "tsc -p tsconfig.build.json",
     "prepack": "pnpm run build"
   },
-  "dsh": {
-    "bundle": {
-      "patch": "./cordis.patch.yml"
-    },
-    "compatibility": {
-      "dshReleases": {
-        "0.3.0-rc.2+": "compatible"
-      }
-    }
-  },
-  "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.2.1",
-    "@deepseek-ai/dsh-compaction": ">=0.3.0-rc.2 <0.4.0-0",
-    "@deepseek-ai/dsh-llm": ">=0.3.0-rc.2 <0.4.0-0",
-    "@deepseek-ai/dsh-session": ">=0.3.0-rc.2 <0.4.0-0",
-    "@deepseek-ai/dsh-system-prompt": ">=0.3.0-rc.2 <0.4.0-0",
-    "@deepseek-ai/dsh-token-meter": ">=0.3.0-rc.2 <0.4.0-0",
-    "@deepseek-ai/dsh-tools": ">=0.3.0-rc.2 <0.4.0-0",
-    "@deepseek-ai/schemastery": "^3.20.1"
-  },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
-    "@deepseek-ai/dsh": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-agent": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-brand": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-command-compact": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-commands": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-compaction": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-llm": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-scope": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-session": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-session-data": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-session-projection": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-session-store": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-system-prompt": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-token-meter": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-tool-registry-native": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-tools": "0.3.0-rc.3",
-    "@deepseek-ai/dsh-util-values": "0.3.0-rc.3",
-    "@deepseek-ai/schemastery": "3.20.1",
     "@types/node": "24.10.1",
     "typescript": "5.9.3",
     "vitest": "3.2.4"

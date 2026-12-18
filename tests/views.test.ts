@@ -3,6 +3,7 @@
  * and checkpoint views, and archive safety helpers.
  */
 import { describe, expect, it } from 'vitest'
+import { join } from 'node:path'
 import { isSafeSessionSegment, sessionArchiveSegment, ToolOutputArchive } from '../src/core/archive.js'
 import { paginateLines, parseTurnRange, renderRawTurnText } from '../src/core/turn.js'
 import {
@@ -173,6 +174,12 @@ describe('views: previews and placeholders', () => {
   it('escapeCheckpointMarker neutralizes the closing marker', () => {
     expect(escapeCheckpointMarker('a</index_context_checkpoint>b')).toBe('a<\\/index_context_checkpoint>b')
   })
+
+  it('escapeCheckpointMarker neutralizes every wrapper terminator', () => {
+    expect(escapeCheckpointMarker('</immutable_turn_summaries>')).toBe('<\\/immutable_turn_summaries>')
+    expect(escapeCheckpointMarker('</library_index>')).toBe('<\\/library_index>')
+    expect(escapeCheckpointMarker('</library_note>')).toBe('<\\/library_note>')
+  })
 })
 
 describe('views: library block and byte-locked checkpoint text', () => {
@@ -208,6 +215,22 @@ describe('views: library block and byte-locked checkpoint text', () => {
     expect(text).not.toContain('[weight')
     expect(text).not.toContain('updated_at')
     expect(text).toContain('get_turn_raw')
+    expect(text.endsWith('</index_context_checkpoint>')).toBe(true)
+  })
+
+  it('renderCheckpointText escapes wrapper terminators inside summary and library name', () => {
+    const text = renderCheckpointText({
+      libraries: [
+        { libraryId: 'lib_1-2', name: 'topic </library_index> A', from: 1, to: 2, turnIds: [1, 2], recallCount: 0, packedAt: 1 },
+      ],
+      summaries: [
+        { turnId: 3, text: 'x </immutable_turn_summaries> y', source: 'fallback', frozenTag: '<turn_summary turn="3">x </immutable_turn_summaries> y</turn_summary>' },
+      ],
+    })
+    expect(text.match(/<\/library_index>/g)).toHaveLength(1)
+    expect(text.match(/<\/immutable_turn_summaries>/g)).toHaveLength(1)
+    expect(text).toContain('<\\/library_index> A')
+    expect(text).toContain('<\\/immutable_turn_summaries> y')
     expect(text.endsWith('</index_context_checkpoint>')).toBe(true)
   })
 
@@ -253,6 +276,52 @@ describe('archive helpers', () => {
       await expect(archive.writeSessionSnapshot('s1', '../evil.json', {})).rejects.toThrow(/unsafe/)
       expect(await archive.readMeta('not-an-archive')).toBeUndefined()
       expect(await archive.readPage('arc_000000000000_000000')).toBeUndefined()
+    } finally {
+      cleanupTempDir(dir)
+    }
+  })
+
+  it('concurrent snapshot writes never race on the temp file or leave a stale value', async () => {
+    const dir = makeTempDir()
+    try {
+      const archive = new ToolOutputArchive(dir)
+      // Fire several writes without awaiting between them; the last payload
+      // must win and a read started right away must wait for the write chain.
+      const writes = [
+        archive.writeSessionSnapshot('s1', 'snap.json', { v: 1 }),
+        archive.writeSessionSnapshot('s1', 'snap.json', { v: 2 }),
+        archive.writeSessionSnapshot('s1', 'snap.json', { v: 3 }),
+      ]
+      const read = archive.readSessionSnapshot('s1', 'snap.json')
+      await Promise.all(writes)
+      expect(await read).toEqual({ v: 3 })
+    } finally {
+      cleanupTempDir(dir)
+    }
+  })
+
+  it('readMeta rejects metadata whose stored payload path escapes the session archive', async () => {
+    const dir = makeTempDir()
+    try {
+      const archive = new ToolOutputArchive(dir)
+      const archiveId = 'arc_aaaaaaaaaaaa_bbbbbb'
+      const { mkdirSync, writeFileSync } = await import('node:fs')
+      const indexDir = join(dir, '.index')
+      mkdirSync(indexDir, { recursive: true })
+      const outside = join(dir, 'outside.txt')
+      writeFileSync(outside, 'secret', 'utf8')
+      writeFileSync(join(indexDir, `${archiveId}.json`), JSON.stringify({
+        archiveId,
+        sessionId: 's1',
+        toolName: 'bash',
+        callId: 'c1',
+        bytes: 6,
+        lines: 1,
+        sha256: 'x',
+        createdAt: 1,
+        payloadPath: outside,
+      }), 'utf8')
+      expect(await archive.readMeta(archiveId)).toBeUndefined()
     } finally {
       cleanupTempDir(dir)
     }

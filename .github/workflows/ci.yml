@@ -43,5 +43,6 @@ jobs:
       - name: Build
         run: pnpm build
 
-      - name: Smoke-test the built entry
-        run: node -e "import('./lib/index.js').then(m => { if (m.name !== 'index-context') throw new Error('bad plugin name: ' + m.name); if (typeof m.apply !== 'function') throw new Error('missing apply'); console.log('built entry OK:', m.name, m.inject.join(',')) })"
+      - name: Smoke-test the built entries
+        run: >-
+          node -e "Promise.all([import('./lib/index.js'), import('./lib/core/index.js'), import('./lib/adapter/index.js')]).then(([pkg, core, adapter]) => { if (typeof pkg.IndexContextRuntime !== 'function') throw new Error('missing IndexContextRuntime'); if (typeof core.IndexContextEngine !== 'function') throw new Error('missing core IndexContextEngine'); if (typeof adapter.resolveRuntimeConfig !== 'function') throw new Error('missing adapter resolveRuntimeConfig'); console.log('built entries OK:', pkg.IndexContextRuntime.name, core.IndexContextEngine.name) })"

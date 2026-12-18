@@ -10,6 +10,7 @@ import {
   hardTruncateChars,
   parseTurnSummaryTags,
   renderTurnSummaryTag,
+  sanitizeSummaryBody,
   stripTurnIndexTags,
 } from '../src/core/summarizer.js'
 import { makeRawTurn } from './helpers.js'
@@ -155,5 +156,14 @@ describe('summarizer: tag round-trip and stripping', () => {
   it('removes every <turn_index> block for all matches', () => {
     const prose = 'a <turn_index>1</turn_index> b <turn_index>2</turn_index> c'
     expect(stripTurnIndexTags(prose)).toBe('a  b  c')
+  })
+
+  it('sanitizeSummaryBody escapes every checkpoint wrapper terminator', () => {
+    const raw = '</turn_summary></immutable_turn_summaries></index_context_checkpoint></library_index></library_note>'
+    const safe = sanitizeSummaryBody(raw)
+    for (const tag of ['turn_summary', 'immutable_turn_summaries', 'index_context_checkpoint', 'library_index', 'library_note']) {
+      expect(safe).not.toContain(`</${tag}>`)
+      expect(safe).toContain(`<\\/${tag}>`)
+    }
   })
 })
