@@ -37,9 +37,17 @@ and normal-sized tool calls. It **can still blow the window within a few turns**
 agent repeatedly reads very large files, dumps giant logs, or pastes huge terminal output —
 a single such turn may exceed the hot window before anything can be folded.
 
+In that regime the **freeze path is never reached**: the provider overflow fires mid-turn,
+and the `agent/request-error` handler adopts the unfinished turn, packs everything into
+one library, replaces the prefix with one checkpoint, and returns `retry`. That keeps the
+session alive and lossless, but the turn is split across multiple context windows. Freeze
+batches only run when `2n` turns fit inside the window (see
+[Scenario comparison](#scenario-comparison--chat-development-extreme)).
+
 **Mitigations if you hit that:**
 
-- lower `hotWindowTurns` (e.g. `2`) so batches freeze sooner;
+- lower `hotWindowTurns` so `2n` turns fit inside the window (e.g. `1`–`2` for very
+  large development turns);
 - lower `indexMaxChars` so summaries stay cheap;
 - keep individual tool outputs small (paging / grep-style tools / `read_archived_output`)
   rather than dumping whole files;
@@ -59,13 +67,129 @@ that ships both primitives.
 | **Full LLM compaction** (summarize everything) | ❌ the summary is rewritten on every compaction → prefix changes | ⚠️ lossy paraphrase, can hallucinate | flat | expensive, non-deterministic, and it destroys the cache it was meant to save |
 | **Two-tier index library** (this plugin) | ✅ Tier-1 summaries are append-only; Tier-2 libraries change only on a collision pack | ✅ raw turns stay in the cold ledger and are pageable | low (library names + compact tags) | retrieval discipline is required — hence the strict grounding rule |
 
-![KV cache prefix comparison](docs/kv-cache-comparison.svg)
+<!--
+  DIAGRAM SLOT 0 — KV-cache prefix comparison.
+  Intended file: docs/kv-cache-comparison.svg
+  Suggested content: prefix reuse across turn k and turn k+1 for sliding window,
+  full LLM compaction, and the two-tier index library.
+  When the file is ready, replace the placeholder line below with:
+  ![KV cache prefix comparison](docs/kv-cache-comparison.svg)
+-->
+
+> **Diagram slot — KV-cache prefix comparison** · placeholder for `docs/kv-cache-comparison.svg`
+
+---
+
+## Scenario comparison — chat, development, extreme
+
+The tables below come from an analytical model of the mechanism under one fixed
+configuration. They show the two operating regimes — **freeze** when `2n` turns fit in the
+window, and **collision** when a single turn is already too large — and compare them with
+traditional context handling.
+
+### Model
+
+- Context limit **1,000,000 tokens**; tool definitions **20,000 tokens** (constant prefix).
+- **100 turns × 100 steps** = 10,000 requests, one request per step.
+- **`mode: freeze`, `hotWindowTurns: 5`** (window capacity `2n = 10` turns; first freeze at
+  the end of turn 10), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
+  ≈ 1.6 KiB ≈ 0.4k tokens).
+- Per-turn content is counted as visible context tokens; assistant output stays in
+  context. Archived-output read-backs (`open_library` / `get_turn_raw` /
+  `read_archived_output`) are **transient**: visible in the current turn, folded to compact
+  placeholders at the next turn's pre-step (modeled evenly across the turn's 100 steps).
+  "Net growth" is the context growth per turn after that fold. In dsh the guard runs in
+  `tools/post-execute`, folding in `agent/pre-step`, and overflow recovery in
+  `agent/request-error`.
+- Prefix cache hit = longest common prefix with the previous request's prompt (ideal
+  prefix cache). Cost-equivalent prices cached input at 0.1× normal input and ignores
+  output pricing; failed overflowing requests are not billed; a collision checkpoint is
+  ≈ 0.4k tokens and a freeze batch checkpoint ≈ 0.6k tokens.
+- Traditional baselines use the same visible content: **full context without compaction**
+  stops at the first overflow; **conventional LLM compaction** summarizes the history into
+  a 5k-token summary at overflow (the compaction call costs about one uncached 1M-token
+  input plus the summary output).
+
+### Workloads
+
+| workload | tool output / turn | model output / turn | archived-output read-back / turn | visible / turn | net growth / turn |
+| --- | --- | --- | --- | --- | --- |
+| **Chat** | 20k | 20k | — | **40k** | 40k |
+| **Regular development** | 100k | 100k | 100k | **300k** | ~205k |
+| **Extreme** | 300k | 300k | 200k | **800k** | ~605k |
+
+### This plugin
+
+| workload | overflows | freeze batches | peak prompt | avg prompt | cumulative input | uncached (prefill) | KV hit rate | model output | input + output | cost-equivalent |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| **Chat** | 0 | 18 | 430k | 315k | **3.15B** | 7.6M | **99.76%** | 2M | 3.15B | **322M** |
+| **Regular development** | 22 | 0 | 1.00M | 519k | **5.19B** | 46.9M | **99.10%** | 10M | 5.20B | **561M** |
+| **Extreme** | 70 | 0 | 999k | 523k | **5.23B** | 112.6M | **97.85%** | 30M | 5.26B | **624M** |
+
+### Traditional context
+
+| workload | full context, no compaction | conventional LLM compaction | this plugin vs LLM compaction |
+| --- | --- | --- | --- |
+| **Chat** | overflow at turn 25, step 52 (2451 steps done) | 4 compactions; input 5.02B; uncached 8.0M; hit 99.84%; equivalent 509M | input **−37%**, equivalent **−37%**, hit rate flat |
+| **Regular development** | overflow at turn 4, step 28 (327 steps done) | 30 compactions; input 5.12B; uncached 60.1M; hit 98.83%; equivalent 566M | input +1.4%, uncached **−22%**, hit +0.27 pp, equivalent −0.8%; 30 fewer LLM summaries |
+| **Extreme** | overflow at turn 2, step 24 (123 steps done) | 81 compactions; input 5.17B; uncached 160.3M; hit 96.90%; equivalent 661M | input +1.2%, uncached **−30%**, hit +0.95 pp, equivalent **−5.6%**; 81 fewer LLM summaries |
+
+### What it shows
+
+- **Freeze needs `2n` turns to fit.** With `n = 5` and a 1M window, the hot window can only
+  reach turn 10 if net content is ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Chat (40k)
+  qualifies: 18 freeze batches, 0 overflows, average prompt 315k, cumulative input 3.15B —
+  37% less than conventional LLM compaction, with equivalent cost 322M vs 509M.
+- **Development and extreme overflow before freeze.** At ~205k and ~605k net per turn, ten
+  turns would need ~2.05M and ~6.05M tokens; overflow fires in turn 5 and turn 2, so freeze
+  batches = 0 and the collision path runs 22 / 70 times. The unfinished turn is adopted as
+  `partial`; context stays inside the window but is reset mid-turn.
+- **In the overflow regime cumulative input is similar** (5.19B vs 5.12B; 5.23B vs 5.17B)
+  because the "fill to ~1M, then reset" sawtooth averages ≈ `C/2` regardless of per-turn
+  size. The plugin's gains are fewer uncached tokens (−22% / −30%), a higher hit rate
+  (+0.3 / +1.0 pp), zero LLM summary calls (saving 30M / 80M input tokens), and
+  losslessness — raw turns stay pageable in the cold ledger, while an LLM summary is a
+  lossy paraphrase.
+- **Sliding window, for reference:** the prompt stays near 1M and re-prefills almost every
+  request — 8.8B / 9.8B / 9.9B cumulative input with 15.9% / 3.7% / 2.6% hit rates in this
+  model.
+- **Tuning `n`:** with `hotWindowTurns: 1` (capacity 2 turns), regular development also
+  stays on the freeze path in this model (0 overflows, 4.01B cumulative input, ~446M
+  cost-equivalent).
+- **Sensitivity:** if the read-backs cluster at the end of a turn instead of being spread
+  evenly, folding invalidates less of the previous turn (development hit 99.60%,
+  equivalent 522M; extreme 98.83%, 563M). If the read-back tokens are counted inside the
+  tool/output figures instead of added on top, development becomes 5.11B / 99.43% / 538M
+  (11 overflows) and extreme 5.11B / 98.41% / 583M (50 overflows). Real provider tokenizers
+  and prompt-cache policies will move these numbers.
 
 ---
 
 ## How it works
 
-![architecture](docs/architecture.svg)
+<!--
+  DIAGRAM SLOT 1 — context structure diagram.
+  Intended file: docs/context-structure.svg
+  Suggested content: one request's model-visible stack (system + tools; byte-locked
+  checkpoint with library index, Tier-1 summaries, static note; verbatim hot window)
+  plus the lossless cold ledger on disk and ephemeral read-back arrows.
+  When the file is ready, replace the placeholder line below with:
+  ![Context structure](docs/context-structure.svg)
+-->
+
+> **Diagram slot 1 — Context structure** · placeholder for `docs/context-structure.svg`
+
+<!--
+  DIAGRAM SLOT 2 — lifecycle flow diagram.
+  Intended file: docs/flow.svg
+  Suggested content: step loop (pre-step fold + flush → model → tools + output guard →
+  turn end), window rotation at turn 2n (append-only freeze), and the overflow collision
+  path (adopt → deterministic pack into one library → fold hot turns → replace prefix → retry).
+  When the file is ready, replace the placeholder line below with:
+  ![Lifecycle flow](docs/flow.svg)
+-->
+
+> **Diagram slot 2 — Lifecycle flow** · placeholder for `docs/flow.svg`
 
 ### The two tiers (never inverted)
 
@@ -128,6 +252,8 @@ The plugin deliberately has **no weight decay** and **no background re-sorting**
   `n` turns freeze in one batch into Tier-1 summaries and the newest `n` stay hot. Every
   `n` turns after that (`3n`, `4n`, …) freezes the next batch of `n`. The prefix
   therefore changes only once per `n` turns — that is what keeps a prefix cache warm.
+  Freeze batches are reached only if `2n` turns fit inside the window before any overflow;
+  otherwise the collision path below is what runs (see the scenario comparison).
 - **`rolling`.** The oldest turn is archived every turn, keeping the window flat. Cheaper
   on tokens, but the prefix changes every turn — this necessarily causes a big drop in
   KV cache hit rate.
@@ -158,6 +284,22 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
    summary (its fallback summary carries `(turn was interrupted before it finished)`),
    and folded into the library before the retry.
 
+### Tool-output guard and ephemeral read-back
+
+- **Guard.** The `tools/post-execute` waterfall archives any non-retrieval tool output over
+  **2 KiB** and returns a compact placeholder with head/tail previews (≈ 1.6 KiB). The
+  complete output is stored verbatim on disk; the model pages it back with
+  `read_archived_output` when needed. Built-in retrieval tools are exempt from the guard
+  to avoid recursive archiving.
+- **Ephemeral read-back.** Results of `open_library`, `get_turn_raw`, and
+  `read_archived_output` are kept in full for the current turn's continuous reasoning.
+  At the next turn's `agent/pre-step` they are replaced with compact placeholders while
+  preserving `tool_call` pairing; the raw records stay in the append-only log.
+  `get_turn_raw` is the only call that increments `recall_count`; `open_library` does not.
+- **Cache effect.** Folding is a surface replacement, so it invalidates the prefix cache
+  from the first folded result onward (the tail of the previous turn). Everything before
+  that — the system prompt, tool definitions, and earlier checkpoint bytes — stays cached.
+
 ---
 
 ## Install
@@ -187,8 +329,8 @@ which this plugin provides.
 
 > **Git installs need one extra step.** A `github:` install builds from source through the
 > package's `prepare` script, and pnpm blocks build scripts until you allow them. If
-> `dsh plugin add` fails, copy the exact package key pnpm printed into `allowBuilds` in
-> `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:`
+> `dsh plugin add` fails, copy the exact package key pnpm printed into
+> `allowBuilds` in `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:`
 > installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra. At runtime the plugin also needs `@deepseek-ai/dsh-session-store` and `@deepseek-ai/dsh-commands`, which ship with dsh; both are declared as peer dependencies.
 
 ### Manual wiring (if you compose profiles by hand)
