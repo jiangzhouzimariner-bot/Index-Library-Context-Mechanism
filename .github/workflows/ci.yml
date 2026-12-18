@@ -44,4 +44,5 @@ jobs:
         run: pnpm build
 
       - name: Smoke-test the built entry
-        run: node -e "import('./lib/index.js').then(m => { if (m.name !== 'index-context') throw new Error('bad plugin name: ' + m.name); if (typeof m.apply !== 'function') throw new Error('missing apply'); console.log('built entry OK:', m.name, m.inject.join(',')) })"
+        run: >-
+          node -e "import('./lib/index.js').then(m => { if (m.name !== 'index-context') throw new Error('bad plugin name: ' + m.name); if (typeof m.apply !== 'function') throw new Error('missing apply'); console.log('built entry OK:', m.name, m.inject.join(',')) })"
