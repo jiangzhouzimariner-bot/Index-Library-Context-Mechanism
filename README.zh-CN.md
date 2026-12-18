@@ -4,8 +4,9 @@
 字节锁定。宿主无关：引擎与适配层都是纯 TypeScript，不依赖任何 Harness。
 
 每轮离开热窗口后成为 **一级不可变单轮摘要（Tier-1）**，严格追加在上一批之后，前缀 KV Cache
-稳定命中；撞线兜底时，所有一级摘要结合磁盘上的 `recall_count` 压成 **一个二级库（Tier-2）**。
-所有原始轮次留在冷账本里零丢失，通过三个瞬态检索工具按需回读。
+稳定命中；撞线兜底时，早先的一级摘要结合磁盘上的 `recall_count` 压成 **一个二级库（Tier-2）**，
+被中断的开放轮次则把它的 Tier-1 摘要保留在常驻 checkpoint 里。所有原始轮次留在冷账本里零丢失，
+通过三个瞬态检索工具按需回读。
 
 Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 
@@ -35,17 +36,17 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 折叠还没来得及发生。
 
 在这种负载下 **freeze 路径根本走不到**：provider 溢出会在轮内触发，撞线路径（`handleOverflow`）
-会采纳未结束的轮次、全部压成一个库、用单个 checkpoint 替换前缀并返回 `{ retry: true }`。
-会话因此不丢数据、能继续跑，但这一轮被拆到多个上下文窗口里完成。freeze 批次只有在 `2n` 轮能放进
-窗口时才会发生（见下面的[场景对比](#场景对比--对话--常规开发--极限)）。
+会采纳未结束的轮次、把更早的轮次压成一个库、保留被中断轮次的 Tier-1 摘要、用单个 checkpoint 替换
+前缀并返回 `{ retry: true }`。会话因此不丢数据、能继续跑，但这一轮被拆到多个上下文窗口里完成。
+freeze 批次只有在 `2n` 轮能放进窗口时才会发生（见下面的[场景对比](#场景对比--对话--常规开发--极限)）。
 
 **撞上时的缓解手段：**
 
 - 调小 `hotWindowTurns`，让 `2n` 轮能放进窗口（例如对很大的开发轮次用 `1`–`2`）；
 - 调小 `indexMaxChars`，让摘要更便宜；
 - 让单次工具输出保持小体积（分页读取、grep 类工具、`read_archived_output` 翻页），而不是整文件倾倒；
-- 真的溢出时，`handleOverflow` 会把日志里仍在上下文的内容全部采纳并一次性压成一个库，返回
-  `{ retry: true }`，是可恢复事件。
+- 真的溢出时，`handleOverflow` 会把日志里仍在上下文的内容全部采纳，把更早的轮次压成一个库并保留
+  被中断轮次的 Tier-1 摘要，返回 `{ retry: true }`，是可恢复事件。
 
 `src/core` 这一层**零 Harness / Cordis 依赖**，可以嵌入任何宿主。
 
@@ -119,8 +120,8 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 
 | 对比项 | 本插件 | 传统 LLM 压缩 |
 | --- | --- | --- |
-| 运行路径 / 次数 | **撞线路径**：10 轮需要 ~2.05M > 1M，freeze 来不及触发；**22 次撞线**（轮内 overflow → 采纳 partial → 零 LLM 压成一个库 → 替换前缀 → 重试） | 撞 1M 即整段摘要 —— **30 次** |
-| 压缩时发生什么 | 确定性压库：所有摘要合并成 1 个 Tier-2 库，热轮变为 Tier-1；零 LLM；冷账本无损 | 整段历史 → 5k LLM 摘要；有损；前缀重写 |
+| 运行路径 / 次数 | **撞线路径**：10 轮需要 ~2.05M > 1M，freeze 来不及触发；**22 次撞线**（轮内 overflow → 采纳 partial → 早先轮次零 LLM 压成一个库、被中断轮次保留常驻摘要 → 替换前缀 → 重试） | 撞 1M 即整段摘要 —— **30 次** |
+| 压缩时发生什么 | 确定性压库：早先的摘要合并成 1 个 Tier-2 库，早先的热轮变为 Tier-1，被中断轮次的 Tier-1 摘要保留常驻；零 LLM；冷账本无损 | 整段历史 → 5k LLM 摘要；有损；前缀重写 |
 | 峰值 / 平均 prompt | 1.00M / 519k | 1.00M / 509k |
 | 累计输入 | 5.19B | 5.12B |
 | 未命中缓存（prefill） | **46.9M** | 60.1M |
@@ -137,8 +138,8 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 
 | 对比项 | 本插件 | 传统 LLM 压缩 |
 | --- | --- | --- |
-| 运行路径 / 次数 | **撞线路径**：10 轮需要 ~6.05M > 1M；freeze 批次 = 0；**70 次撞线** | 撞 1M 即整段摘要 —— **81 次** |
-| 压缩时发生什么 | 确定性压库：所有摘要合并成 1 个 Tier-2 库，热轮变为 Tier-1；零 LLM；冷账本无损 | 整段历史 → 5k LLM 摘要；有损；前缀重写 |
+| 运行路径 / 次数 | **撞线路径**：10 轮需要 ~6.05M > 1M；freeze 批次 = 0；**70 次撞线**（轮内 overflow → 采纳 partial → 早先轮次零 LLM 压成一个库、被中断轮次保留常驻摘要 → 替换前缀 → 重试） | 撞 1M 即整段摘要 —— **81 次** |
+| 压缩时发生什么 | 确定性压库：早先的摘要合并成 1 个 Tier-2 库，早先的热轮变为 Tier-1，被中断轮次的 Tier-1 摘要保留常驻；零 LLM；冷账本无损 | 整段历史 → 5k LLM 摘要；有损；前缀重写 |
 | 峰值 / 平均 prompt | 999k / 523k | 997k / 509k |
 | 累计输入 | 5.23B | 5.17B |
 | 未命中缓存（prefill） | **112.6M** | 160.3M |
@@ -191,8 +192,8 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
   图位 2 —— 生命周期流程图。
   目标文件：docs/flow.svg
   建议内容：步循环（pre-step 折叠 + 投影 → 模型 → 工具与输出保护 → 轮末），
-  第 2n 轮的窗口轮换（只追加的 freeze），以及溢出撞线路径（采纳 → 零 LLM 压成一个库 →
-  冻结热轮 → 替换前缀 → 重试）。
+  第 2n 轮的窗口轮换（只追加的 freeze），以及溢出撞线路径（采纳 → 早先轮次零 LLM 压成一个库、
+  被中断轮次保留常驻摘要 → 替换前缀 → 重试）。
   图准备好后，把下面的占位行替换为：
   ![流程图](docs/flow.svg)
 -->
@@ -255,7 +256,7 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
 - **`rolling`。** 每轮归档最旧一轮，窗口保持恒定。更省 Token，但前缀每轮都变 ——
   **必定导致 KV Cache 命中率大幅下降**。
 
-### 撞线兜底（一锅端）
+### 撞线兜底
 
 **没有任何百分比主动压力压缩。** 只有宿主显式触发（上下文窗口溢出或手动压缩请求）才触发撞线：
 
@@ -263,15 +264,22 @@ Apache-2.0 · TypeScript · Node ≥ 20 · 零运行时依赖
    的中断轮次，或库挂载前就结束的轮次 —— 会先被重建并采纳，保证替换 checkpoint 不会悄悄毁掉它。
    只打开了 `turn/start` 却没记录内容的空轮次会跳过；被恢复的轮次标记 `partial`，兜底摘要末尾写明
    `(turn was interrupted before it finished)`。
-1. **确定性压库。** 当前所有散落的一级摘要（若存在旧二级库则**同级合并**）全部合并成**一个**
-   二级库；库名按磁盘 `recall_count` 排序生成，摘要原文不再经过 LLM 改写。
-2. **原文转索引。** 撞线时仍在上下文中的全部热窗口轮次冻结为一级摘要，折叠进该库。
-3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 被折叠的轮次节点）被替换为**一个**合并后的
-   checkpoint，只携带合并后的库区（`replaceAllArchived: true`）。常规 freeze 批次仍然永不重写旧
-   checkpoint —— 只有撞线才会把过期节点折叠掉，因此 `open_library` 不会遇到已被合并掉的库 id。
+1. **确定性压库（更早的轮次）。** 之前的所有一级摘要（若存在旧二级库则**同级合并**）全部合并成
+   **一个**二级库；库名按磁盘 `recall_count` 排序生成，摘要原文不再经过 LLM 改写。被中断开放轮次的
+   摘要**不**折进这个库。
+2. **原文转索引。** 更早的热窗口轮次冻结为一级摘要，折叠进该库。被中断的开放轮次同样冻结，
+   但它的 Tier-1 摘要**保留常驻**在 checkpoint 的 `<immutable_turn_summaries>` 中（其兜底摘要带
+   `(turn was interrupted before it finished)`），让重试后的请求能接着完成这一轮。没有开放轮次
+   （或开放轮次没记录内容）时，checkpoint 与以前一样只携带库区。
+3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 已归档轮次的节点，包括被中断轮次的
+   原文节点）被替换为**一个**合并后的 checkpoint，携带库区以及（若存在）常驻的被中断轮次摘要
+   （`replaceAllArchived: true`）。常规 freeze 批次仍然永不重写旧 checkpoint —— 只有撞线才会把过期
+   节点折叠掉，因此 `open_library` 不会遇到已被合并掉的库 id。被中断轮次的原始记录仍在冷账本里，
+   可用 `get_turn_raw` 翻页读取。
 4. **重试。** 因溢出触发时结果带 `retry: true`，让宿主重试本次请求。
 5. **溢出时的未结束轮次。** 报溢出时仍未结束的开放轮次由第 0–3 步覆盖：以 `partial` 采纳、
-   冻结成一级摘要（其兜底摘要带 `(turn was interrupted before it finished)`），并折叠进库后再重试。
+   冻结成一级摘要（其兜底摘要带 `(turn was interrupted before it finished)`），其余常驻在
+   checkpoint 里，更早的轮次则进入库中，然后再重试。
 
 ### 工具输出保护与瞬态回读
 
@@ -302,7 +310,7 @@ engine.ingestTurn('session-1', rawTurnRecord)     // 冷账本 + 自动冻结策
 engine.renderCheckpoint('session-1')              // 字节锁定 checkpoint 文本
 engine.openLibrary('session-1', { libraryId })    // 展开 Tier-2 库
 engine.getTurnRaw('session-1', 3, { offset: 1 })  // 无损原文读取（累加 recall_count）
-engine.packLibrary('session-1')                   // 撞线压成一个库
+engine.packLibrary('session-1', { keepResidentTurnIds: [3] }) // 撞线：更早轮次压库，保留第 3 轮摘要常驻
 ```
 
 ### 通用适配层
@@ -315,7 +323,7 @@ engine.packLibrary('session-1')                   // 撞线压成一个库
 | `ingestEvent(sessionId, event)` | 喂入归一化的 `turn/start`、`user/message`、`tool/call`、`tool/result`、`assistant/message`、`turn/end`；`turn/end` 摄取原文并应用窗口轮换 |
 | `guardToolOutput(sessionId, { toolName, callId, text })` | 把超大工具输出落盘并返回紧凑占位 |
 | `beforeStep(sessionId, { turn, readResults? })` | 折叠历史的瞬态回读结果，并投影待处理的冻结批次 |
-| `handleOverflow(sessionId, logEvents?)` | 采纳遗漏/中断轮次，全部压成一个库，返回 `{ retry, checkpoint }` |
+| `handleOverflow(sessionId, logEvents?)` | 采纳遗漏/中断轮次，早先轮次压成一个库、被中断轮次保留常驻摘要，返回 `{ retry, checkpoint }` |
 | `compactNow(sessionId, logEvents?)` | 显式手动压库（例如 `/compact`） |
 | `flushPending(sessionId)` | 待冻结批次的只追加 checkpoint |
 | `tools()` | 三个宿主无关检索工具定义（JSON Schema 参数 + `execute`） |

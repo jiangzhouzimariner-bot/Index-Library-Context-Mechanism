@@ -124,6 +124,16 @@ function hasContent(record: { userText: string; assistantTexts: readonly string[
     || record.toolCalls.length > 0 || record.toolResults.length > 0
 }
 
+/** Turn id of the open turn at the tail of a normalized host log, if any. */
+function openTurnOf(events: readonly TurnEventInput[]): number | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event?.type === 'turn/end') return undefined
+    if (event?.type === 'turn/start' && typeof event.turn === 'number') return event.turn
+  }
+  return undefined
+}
+
 /**
  * Host-neutral indexed-context runtime.
  *
@@ -389,18 +399,23 @@ export class IndexContextRuntime {
 
   /**
    * Collision pack (`context-overflow` or manual `/compact`): adopt everything
-   * still in the host log, pack the whole archive into one library, and return
-   * one merged checkpoint instruction replacing the archived prefix.
+   * still in the host log, pack earlier turns into one library while keeping
+   * the interrupted open turn's summary resident, and return one merged
+   * checkpoint instruction replacing the archived prefix.
    */
   pack(sessionId: string, options: {
     readonly logEvents?: readonly TurnEventInput[]
     readonly includeOpenTurn?: boolean
     readonly reason: 'overflow' | 'manual'
   } = { reason: 'manual' }): PackResult {
+    const openTurn = options.logEvents === undefined ? undefined : openTurnOf(options.logEvents)
     if (options.logEvents !== undefined) {
       this.adoptMissingTurns(sessionId, options.logEvents, { includeOpenTurn: options.includeOpenTurn === true })
     }
-    const packed = this.engine.packLibrary(sessionId)
+    const packed = this.engine.packLibrary(
+      sessionId,
+      openTurn === undefined ? {} : { keepResidentTurnIds: [openTurn] },
+    )
     if (packed.archivedTurnIds.length > 0) this.markPending(sessionId, packed.archivedTurnIds)
     const checkpoint = this.buildCollisionCheckpoint(sessionId, options.reason)
     this.pendingArchived.delete(sessionId)
@@ -410,16 +425,15 @@ export class IndexContextRuntime {
 
   private buildCollisionCheckpoint(sessionId: string, reason: 'overflow' | 'manual'): CheckpointInstruction | undefined {
     if (!this.engine.hasSession(sessionId)) return undefined
-    const folded = new Set<number>()
-    for (const library of this.engine.libraries(sessionId)) {
-      for (const turnId of library.turnIds) folded.add(turnId)
-    }
-    if (folded.size === 0) return undefined
+    // The checkpoint carries the merged library plus any resident interrupted
+    // turn's summary; every archived turn's surface nodes are replaced.
+    const archived = this.engine.archivedTurns(sessionId)
+    if (archived.length === 0) return undefined
     return {
       kind: 'checkpoint',
       reason,
       text: this.engine.renderCheckpoint(sessionId),
-      turnIds: [...folded].sort((a, b) => a - b),
+      turnIds: archived,
       replaceAllArchived: true,
     }
   }
@@ -478,7 +492,8 @@ export class IndexContextRuntime {
 
   /**
    * Handle a provider context-window overflow: adopt what is still in the host
-   * log, pack into one library, and return the merged checkpoint + `retry`.
+   * log, pack earlier turns into one library (the interrupted open turn's
+   * summary stays resident), and return the merged checkpoint + `retry`.
    */
   handleOverflow(sessionId: string, logEvents?: readonly TurnEventInput[]): PackResult {
     return this.pack(sessionId, {

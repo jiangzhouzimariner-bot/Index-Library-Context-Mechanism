@@ -158,11 +158,24 @@ export interface ToolOutputDecision {
   readonly archive?: ArchivedToolRecord
 }
 
+/** Options for one full collision pack. */
+export interface PackLibraryOptions {
+  /**
+   * Turn ids whose Tier-1 summaries stay resident in the checkpoint instead of
+   * being folded into the packed library. The overflow path passes the
+   * interrupted open turn here so earlier turns go into the library while the
+   * interrupted turn's summary remains visible after the retry.
+   */
+  readonly keepResidentTurnIds?: readonly number[]
+}
+
 /** Result of one full context-overflow pack. */
 export interface PackOutcome {
   readonly packedLibraries: readonly LibraryRecord[]
   readonly archivedTurnIds: readonly number[]
   readonly hotTurnIds: readonly number[]
+  /** Summaries kept resident outside the library (the interrupted turn, if any). */
+  readonly residentTurnIds: readonly number[]
   /**
    * The mechanical recall-weight line (`[库内回读权重: …]`) the pack prompt
    * carries, derived from the disk recall counters. Empty when nothing was
@@ -514,16 +527,22 @@ export class IndexContextEngine {
   }
 
   /**
-   * Pack the whole archive into a single Tier-2 library and freeze every hot turn.
+   * Pack the archive into a single Tier-2 library and freeze every hot turn.
    *
    * This is the "collision" path: context overflow, or an explicit `/compact`.
    * It is the only operation allowed to change the library block, and the only
    * one that folds Tier-1 summaries into a library.
    *
+   * By default every summary is folded into the library. The overflow path
+   * passes the interrupted open turn in `keepResidentTurnIds`: earlier turns
+   * merge into the library while that turn's Tier-1 summary stays resident in
+   * the checkpoint so the model can continue after the retry.
+   *
    * @param sessionId - owning session.
-   * @returns the packed library, the frozen turns, and the remaining hot turns.
+   * @param options - optional resident-turn exception.
+   * @returns the packed library, the frozen turns, the resident turns, and the remaining hot turns.
    */
-  packLibrary(sessionId: string): PackOutcome {
+  packLibrary(sessionId: string, options: PackLibraryOptions = {}): PackOutcome {
     const state = this.state(sessionId)
     const toFreeze = state.hot.filter(turnId => !state.summaries.has(turnId))
     const outcome = toFreeze.length === 0
@@ -536,14 +555,33 @@ export class IndexContextEngine {
         packedLibraries: [...state.libraries],
         archivedTurnIds: outcome.archivedTurnIds,
         hotTurnIds: [...state.hot],
+        residentTurnIds: [],
         weights,
       }
     }
-    const turnIds = all.map(record => record.turnId)
+    const resident = new Set(
+      (options.keepResidentTurnIds ?? []).filter(turnId => state.summaries.has(turnId)),
+    )
+    const residentTurnIds = [...resident].sort((a, b) => a - b)
+    const libraryRecords = all.filter(record => !resident.has(record.turnId))
+    // Rebuild the fold set from the new library membership so a resident turn
+    // is rendered as an immutable Tier-1 tag in the checkpoint.
+    state.folded.clear()
+    if (libraryRecords.length === 0) {
+      state.libraries.splice(0, state.libraries.length)
+      return {
+        packedLibraries: [],
+        archivedTurnIds: outcome.archivedTurnIds,
+        hotTurnIds: [...state.hot],
+        residentTurnIds,
+        weights,
+      }
+    }
+    const turnIds = libraryRecords.map(record => record.turnId)
     const recallCount = turnIds.reduce((sum, turnId) => sum + (state.recall.get(turnId) ?? 0), 0)
     const library: LibraryRecord = Object.freeze({
       libraryId: libraryIdOf(turnIds),
-      name: this.libraryName(state, all),
+      name: this.libraryName(state, libraryRecords),
       from: turnIds[0] as number,
       to: turnIds[turnIds.length - 1] as number,
       turnIds: Object.freeze(turnIds),
@@ -551,13 +589,14 @@ export class IndexContextEngine {
       packedAt: Date.now(),
     })
     // Libraries merge sideways: a pack replaces the library block wholesale and
-    // folds every Tier-1 tag into the new library. There is no parent directory.
+    // folds every non-resident Tier-1 tag into the new library. There is no parent directory.
     state.libraries.splice(0, state.libraries.length, library)
     for (const turnId of turnIds) state.folded.add(turnId)
     return {
       packedLibraries: [library],
       archivedTurnIds: outcome.archivedTurnIds,
       hotTurnIds: [...state.hot],
+      residentTurnIds,
       weights,
     }
   }
@@ -724,9 +763,10 @@ export class IndexContextEngine {
    * rewritten. The tags themselves are the exact frozen strings, which is what
    * makes the concatenation append-only.
    *
-   * After a collision pack every summary is folded (`state.folded`), so this
-   * returns a library-only checkpoint — the folded tags must not reappear as
-   * standalone Tier-1 summaries in the new node.
+   * After a collision pack only a kept-resident interrupted turn stays outside
+   * the library (`!state.folded`), so a collision batch yields either a
+   * library-only checkpoint or the library plus that resident Tier-1 tag — the
+   * folded tags must not reappear as standalone summaries in the new node.
    * @param sessionId - owning session.
    * @param turnIds - turns frozen by this batch.
    */

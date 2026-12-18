@@ -6,9 +6,10 @@ plain TypeScript with no harness dependencies.
 
 Turns leave the hot window as **immutable single-turn summaries (Tier-1)**, appended
 strictly after the previous batch so a prefix KV cache keeps hitting. When context
-overflows, every summary is folded into one **library (Tier-2)**, guided by a silent
-disk-side `recall_count`. Every raw turn stays in a lossless cold ledger, reachable
-through three ephemeral retrieval tools.
+overflows, earlier summaries are folded into one **library (Tier-2)**, guided by a silent
+disk-side `recall_count`, while an interrupted open turn keeps its Tier-1 summary resident
+in the checkpoint. Every raw turn stays in a lossless cold ledger, reachable through three
+ephemeral retrieval tools.
 
 Apache-2.0 · TypeScript · Node ≥ 20 · zero runtime dependencies
 
@@ -39,8 +40,9 @@ agent repeatedly reads very large files, dumps giant logs, or pastes huge termin
 a single such turn may exceed the hot window before anything can be folded.
 
 In that regime the **freeze path is never reached**: the provider overflow fires mid-turn,
-and the collision path (`handleOverflow`) adopts the unfinished turn, packs everything
-into one library, replaces the prefix with one checkpoint, and returns `{ retry: true }`.
+and the collision path (`handleOverflow`) adopts the unfinished turn, packs earlier turns
+into one library, keeps the interrupted turn's Tier-1 summary resident, replaces the prefix
+with one checkpoint, and returns `{ retry: true }`.
 That keeps the session alive and lossless, but the turn is split across multiple context
 windows. Freeze batches only run when `2n` turns fit inside the window (see
 [Scenario comparison](#scenario-comparison--chat-development-extreme)).
@@ -53,8 +55,8 @@ windows. Freeze batches only run when `2n` turns fit inside the window (see
 - keep individual tool outputs small (paging / grep-style tools / `read_archived_output`)
   rather than dumping whole files;
 - when the window does overflow, `handleOverflow` adopts everything still in the log, packs
-  it into one library in a single shot, and returns `{ retry: true }` — the event is
-  **recoverable**.
+  earlier turns into one library while keeping the interrupted turn's summary resident, and
+  returns `{ retry: true }` — the event is **recoverable**.
 
 `src/core` has **zero harness/Cordis imports** and can be embedded in any host.
 
@@ -140,8 +142,8 @@ No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~2.05M > 1M, freeze is never reached; **22 overflows** (mid-turn overflow → adopt partial → pack one library, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
-| what compression does | deterministic pack: all summaries merge into one Tier-2 library; hot turns become Tier-1; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
+| operating path / count | **collision path**: ten turns need ~2.05M > 1M, freeze is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
+| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 1.00M / 519k | 1.00M / 509k |
 | cumulative input | 5.19B | 5.12B |
 | uncached prefill | **46.9M** | 60.1M |
@@ -158,8 +160,8 @@ No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~6.05M > 1M; freeze batches = 0; **70 overflows** | summarize the whole history at 1M — **81 compactions** |
-| what compression does | deterministic pack: all summaries merge into one Tier-2 library; hot turns become Tier-1; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
+| operating path / count | **collision path**: ten turns need ~6.05M > 1M; freeze batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
+| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 999k / 523k | 997k / 509k |
 | cumulative input | 5.23B | 5.17B |
 | uncached prefill | **112.6M** | 160.3M |
@@ -223,7 +225,8 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   Intended file: docs/flow.svg
   Suggested content: step loop (pre-step fold + flush → model → tools + output guard →
   turn end), window rotation at turn 2n (append-only freeze), and the overflow collision
-  path (adopt → deterministic pack into one library → fold hot turns → replace prefix → retry).
+  path (adopt → earlier turns packed into one library, interrupted turn's summary kept
+  resident → replace prefix → retry).
   When the file is ready, replace the placeholder line below with:
   ![Lifecycle flow](docs/flow.svg)
 -->
@@ -297,7 +300,7 @@ The library deliberately has **no weight decay** and **no background re-sorting*
   on tokens, but the prefix changes every turn — this necessarily causes a big drop in
   KV cache hit rate.
 
-### Collision fallback ("撞线一锅端")
+### Collision fallback ("撞线兜底")
 
 There is **no percentage-based proactive pressure compaction**. Only an explicit host
 signal (context-window overflow or a manual compact request) triggers a collision:
@@ -308,21 +311,28 @@ signal (context-window overflow or a manual compact request) triggers a collisio
    cannot silently destroy it. An unfinished turn that opened but recorded nothing is skipped; a
    recovered turn is flagged `partial` and its fallback summary ends with
    `(turn was interrupted before it finished)`.
-1. **Deterministic pack.** Every Tier-1 summary, together with any existing Tier-2 library, is
-   merged sideways into **one** library; the library name is ranked by the disk
-   `recall_count` counters and no summary text is rewritten by an LLM.
-2. **Raw → index.** Every hot turn still injected is frozen into a Tier-1 summary and
-   folded into that library.
-3. **Replacement.** Every earlier checkpoint node plus the folded turn nodes (the whole
-   archived surface prefix) are replaced by **one** merged checkpoint carrying the single
-   library block (`replaceAllArchived: true`). A regular freeze batch still never rewrites
-   an earlier checkpoint — only a collision folds stale nodes away, so `open_library` never
-   sees a merged-away library id.
+1. **Deterministic pack (earlier turns).** Every earlier Tier-1 summary, together with any
+   existing Tier-2 library, is merged sideways into **one** library; the library name is
+   ranked by the disk `recall_count` counters and no summary text is rewritten by an LLM.
+   The interrupted open turn's summary is **not** folded into this library.
+2. **Raw → index.** Earlier hot turns still injected are frozen into Tier-1 summaries and
+   folded into that library. The interrupted open turn is frozen too, but its Tier-1
+   summary stays **resident** in the checkpoint's `<immutable_turn_summaries>` (its fallback
+   summary carries `(turn was interrupted before it finished)`), so the retried request can
+   continue that turn. If there is no open turn (or it recorded nothing), the checkpoint is
+   library-only, as before.
+3. **Replacement.** Every earlier checkpoint node plus the archived turn nodes (the whole
+   archived surface prefix, including the interrupted turn's raw nodes) are replaced by
+   **one** merged checkpoint carrying the library block and, when present, the resident
+   interrupted-turn summary (`replaceAllArchived: true`). A regular freeze batch still never
+   rewrites an earlier checkpoint — only a collision folds stale nodes away, so `open_library`
+   never sees a merged-away library id. The interrupted turn's raw record stays in the cold
+   ledger and is pageable with `get_turn_raw`.
 4. **Retry.** On overflow the result says `retry: true` so the host retries the request.
 5. **Unfinished turn at overflow.** An unfinished turn still open when the overflow is
    reported is covered by steps 0–3: it is adopted as `partial`, frozen into a Tier-1
-   summary (its fallback summary carries `(turn was interrupted before it finished)`),
-   and folded into the library before the retry.
+   summary (its fallback summary carries `(turn was interrupted before it finished)`), and
+   kept resident in the checkpoint while earlier turns go into the library.
 
 ### Tool-output guard and ephemeral read-back
 
@@ -359,7 +369,7 @@ engine.ingestTurn('session-1', rawTurnRecord)     // cold ledger + auto freeze p
 engine.renderCheckpoint('session-1')              // byte-locked checkpoint text
 engine.openLibrary('session-1', { libraryId })    // Tier-2 expansion
 engine.getTurnRaw('session-1', 3, { offset: 1 })  // lossless raw read (bumps recall_count)
-engine.packLibrary('session-1')                   // collision pack into one library
+engine.packLibrary('session-1', { keepResidentTurnIds: [3] }) // pack earlier turns; keep turn 3 resident
 ```
 
 ### The generic adapter
@@ -373,7 +383,7 @@ touching a host surface:
 | `ingestEvent(sessionId, event)` | feed normalized `turn/start`, `user/message`, `tool/call`, `tool/result`, `assistant/message`, `turn/end`; `turn/end` ingests the raw turn and applies window rotation |
 | `guardToolOutput(sessionId, { toolName, callId, text })` | archive an oversized tool output to disk and return the compact placeholder |
 | `beforeStep(sessionId, { turn, readResults? })` | fold earlier transient read results and project any pending freeze batch |
-| `handleOverflow(sessionId, logEvents?)` | adopt missed/interrupted turns, pack everything into one library, return `{ retry, checkpoint }` |
+| `handleOverflow(sessionId, logEvents?)` | adopt missed/interrupted turns, pack earlier turns into one library, keep the interrupted turn's summary resident, return `{ retry, checkpoint }` |
 | `compactNow(sessionId, logEvents?)` | explicit manual pack (e.g. `/compact`) |
 | `flushPending(sessionId)` | the append-only checkpoint for the pending freeze batch |
 | `tools()` | the three host-neutral retrieval tool definitions (JSON Schema parameters + `execute`) |
