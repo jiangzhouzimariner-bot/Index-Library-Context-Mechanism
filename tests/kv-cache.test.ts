@@ -118,8 +118,8 @@ describe('KV Cache stability: plugin freeze mode keeps earlier checkpoint nodes 
 
       const reply = (turn: number) => `work done ${turn} <turn_index>turn ${turn} key result: file-${turn}.ts</turn_index>`
 
-      // Turns 1-2 fill the hot window.
-      for (const turn of [1, 2]) {
+      // Turns 1-4 fill the hot window.
+      for (const turn of [1, 2, 3, 4]) {
         beginTurn(session, turn)
         await runPreStep(ctx, agent, turn)
         appendUserMessage(session, `request ${turn}`)
@@ -127,14 +127,9 @@ describe('KV Cache stability: plugin freeze mode keeps earlier checkpoint nodes 
       }
       expect(session.deriveMessages().length).toBeGreaterThan(0)
 
-      // Turn 3 exceeds hotWindowTurns=2: turns 1-2 freeze at turn/end; pre-step of turn 4 projects C1.
-      beginTurn(session, 3)
-      await runPreStep(ctx, agent, 3)
-      appendUserMessage(session, 'request 3')
-      avatarStep(session, 3, reply(3))
-
-      beginTurn(session, 4)
-      await runPreStep(ctx, agent, 4)
+      // Turn 4 is the 2n (=4) turn: turns 1-2 freeze at turn/end; pre-step of turn 5 projects C1.
+      beginTurn(session, 5)
+      await runPreStep(ctx, agent, 5)
       const nodesAfterFirstCheckpoint = [...session.surface.nodes]
       expect(nodesAfterFirstCheckpoint.length).toBeGreaterThan(0)
       const firstCheckpointSeq = nodesAfterFirstCheckpoint[0] as number
@@ -148,17 +143,18 @@ describe('KV Cache stability: plugin freeze mode keeps earlier checkpoint nodes 
       expect(firstCheckpointText).toContain('turn 2 key result: file-2.ts')
       expect(firstCheckpointText).toContain('<index_context_checkpoint>')
 
-      appendUserMessage(session, 'request 4')
-      avatarStep(session, 4, reply(4))
-
-      // Turns 5-6: turn 5 ingest archives turns 3-4; pre-step of turn 6 projects C2.
-      beginTurn(session, 5)
-      await runPreStep(ctx, agent, 5)
       appendUserMessage(session, 'request 5')
       avatarStep(session, 5, reply(5))
 
+      // Turns 6-7: turn 6 makes [3,4,5,6] hot, so turn 6 ingest archives turns 3-4;
+      // pre-step of turn 7 projects C2.
       beginTurn(session, 6)
       await runPreStep(ctx, agent, 6)
+      appendUserMessage(session, 'request 6')
+      avatarStep(session, 6, reply(6))
+
+      beginTurn(session, 7)
+      await runPreStep(ctx, agent, 7)
       const nodesAfterSecondCheckpoint = [...session.surface.nodes]
 
       // The earlier checkpoint node is still at the front with the exact same seq and bytes.
@@ -185,12 +181,12 @@ describe('KV Cache stability: plugin freeze mode keeps earlier checkpoint nodes 
       // rewrite the already-landed checkpoint node.
       const compaction = ctx.compaction as IndexContextCompactionEngine
       const recallBefore = compaction.currentEngine.recallCount('kv-session', 1)
-      await executeToolStep(ctx, agent, 6, 1, 'call-read-1', 'get_turn_raw', { turn_id: 1 })
+      await executeToolStep(ctx, agent, 7, 1, 'call-read-1', 'get_turn_raw', { turn_id: 1 })
       expect(JSON.stringify(session.eventAt(firstCheckpointSeq as never))).toBe(firstCheckpointJson)
       expect(compaction.currentEngine.recallCount('kv-session', 1)).toBe(recallBefore + 1)
       expect(compaction.currentEngine.summaryOf('kv-session', 1)?.text).toBe('turn 1 key result: file-1.ts')
 
-      await finishTurnAfterTool(session, 6, 2, `done 6 <turn_index>turn 6 summary</turn_index>`)
+      await finishTurnAfterTool(session, 7, 2, `done 7 <turn_index>turn 7 summary</turn_index>`)
 
       // The prefix still begins with the untouched checkpoint (verified through derived text).
       const derived = derivedText(session)
@@ -227,7 +223,7 @@ describe('KV Cache byte-locked prefix: P2.startsWith(P1) and zero weight polluti
   it('the immutable region of batch k+1 starts byte-for-byte with batch k, even after a read-back', async () => {
     let harness: PluginTestHarness | undefined
     try {
-      // freeze n=2 -> capacity 3: turn 3 freezes 1-2, turn 6 freezes 3-4, ...
+      // freeze n=2 -> capacity 2n = 4: turn 4 freezes 1-2, turn 6 freezes 3-4, ...
       harness = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 2, indexMaxChars: 120 }, { sessionId: 'byte-prefix' })
       const { ctx, session, agent } = harness
       const compaction = ctx.compaction as IndexContextCompactionEngine
@@ -240,12 +236,23 @@ describe('KV Cache byte-locked prefix: P2.startsWith(P1) and zero weight polluti
         finishTurn(session, turn, 1, reply(turn))
       }
 
-      // Turns 1-2 stay hot; turn 3 freezes turns 1-2.
+      // Turns 1-3 stay hot; turn 4 is the 2n turn and freezes turns 1-2 at its end.
       await runTurn(1)
       await runTurn(2)
-      expect(compaction.currentEngine.archivedTurns('byte-prefix')).toEqual([])
       await runTurn(3)
+      expect(compaction.currentEngine.archivedTurns('byte-prefix')).toEqual([])
+
+      // Turn 4 reads turn 2 back three times; the read-back anchor is captured for
+      // turn 4's summary, while the disk counter moves and frozen bytes do not.
+      beginTurn(session, 4)
+      await runPreStep(ctx, agent, 4)
+      for (let round = 0; round < 3; round += 1) {
+        await executeToolStep(ctx, agent, 4, round + 1, `call-read-${round}`, 'get_turn_raw', { turn_id: 2 })
+      }
+      expect(compaction.currentEngine.recallCount('byte-prefix', 2)).toBe(3)
+      finishTurn(session, 4, 4, reply(4))
       expect(compaction.currentEngine.archivedTurns('byte-prefix')).toEqual([1, 2])
+      expect(compaction.currentEngine.hotTurns('byte-prefix')).toEqual([3, 4])
 
       // P1: the frozen summary block of batch 1.
       const p1 = compaction.currentEngine.renderImmutableSummaries('byte-prefix')
@@ -255,21 +262,18 @@ describe('KV Cache byte-locked prefix: P2.startsWith(P1) and zero weight polluti
       expect(p1).not.toContain('archived turns:')
       expect(p1).not.toContain('[weight')
 
-      // Read turn 2 back three times: the disk counter moves, the bytes do not.
-      beginTurn(session, 4)
-      await runPreStep(ctx, agent, 4)
-      for (let round = 0; round < 3; round += 1) {
-        await executeToolStep(ctx, agent, 4, round + 1, `call-read-${round}`, 'get_turn_raw', { turn_id: 2 })
-      }
-      expect(compaction.currentEngine.recallCount('byte-prefix', 2)).toBe(3)
+      // Turn 5: pre-step projects C1; another read-back leaves the frozen bytes identical.
+      beginTurn(session, 5)
+      await runPreStep(ctx, agent, 5)
+      await executeToolStep(ctx, agent, 5, 1, 'call-read-after-freeze', 'get_turn_raw', { turn_id: 2 })
+      expect(compaction.currentEngine.recallCount('byte-prefix', 2)).toBe(4)
       expect(compaction.currentEngine.renderImmutableSummaries('byte-prefix')).toBe(p1)
-      finishTurn(session, 4, 4, reply(4))
+      finishTurn(session, 5, 2, reply(5))
 
-      // Continue to turn 5: hot [3,4] grows to [3,4,5] (capacity 3), which
-      // freezes the oldest n=2 turns -> 3 and 4.
-      await runTurn(5)
+      // Turn 6 makes [3,4,5,6] hot (capacity 4), so it freezes the oldest n=2 turns -> 3 and 4.
+      await runTurn(6)
       expect(compaction.currentEngine.archivedTurns('byte-prefix')).toEqual([1, 2, 3, 4])
-      expect(compaction.currentEngine.hotTurns('byte-prefix')).toEqual([5])
+      expect(compaction.currentEngine.hotTurns('byte-prefix')).toEqual([5, 6])
 
       // P2: the whole immutable region must start with P1 byte-for-byte.
       const p2 = compaction.currentEngine.renderImmutableSummaries('byte-prefix')
@@ -285,11 +289,11 @@ describe('KV Cache byte-locked prefix: P2.startsWith(P1) and zero weight polluti
     }
   })
 
-  it('freeze 2n-1 boundary: no prefix change before 2n-1, one batch freeze at 2n-1', async () => {
+  it('freeze 2n boundary: no prefix change before 2n, one batch freeze at the end of turn 2n', async () => {
     let harness: PluginTestHarness | undefined
     try {
-      // n=3 -> capacity 5: turn 5 freezes 1-3, turns 4-5 stay hot.
-      harness = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 3, indexMaxChars: 120 }, { sessionId: 'window-2n-1' })
+      // n=3 -> capacity 2n = 6: turn 6 freezes 1-3, turns 4-6 stay hot.
+      harness = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 3, indexMaxChars: 120 }, { sessionId: 'window-2n' })
       const { ctx, session, agent } = harness
       const compaction = ctx.compaction as IndexContextCompactionEngine
       const reply = (turn: number) => `done ${turn} <turn_index>summary ${turn}</turn_index>`
@@ -301,17 +305,17 @@ describe('KV Cache byte-locked prefix: P2.startsWith(P1) and zero weight polluti
         finishTurn(session, turn, 1, reply(turn))
       }
 
-      for (let turn = 1; turn <= 4; turn += 1) {
+      for (let turn = 1; turn <= 5; turn += 1) {
         await runTurn(turn)
-        expect(compaction.currentEngine.archivedTurns('window-2n-1')).toEqual([])
-        expect(compaction.currentEngine.renderImmutableSummaries('window-2n-1')).toBe('')
+        expect(compaction.currentEngine.archivedTurns('window-2n')).toEqual([])
+        expect(compaction.currentEngine.renderImmutableSummaries('window-2n')).toBe('')
       }
-      expect(compaction.currentEngine.hotTurns('window-2n-1')).toEqual([1, 2, 3, 4])
+      expect(compaction.currentEngine.hotTurns('window-2n')).toEqual([1, 2, 3, 4, 5])
 
-      await runTurn(5)
-      expect(compaction.currentEngine.archivedTurns('window-2n-1')).toEqual([1, 2, 3])
-      expect(compaction.currentEngine.hotTurns('window-2n-1')).toEqual([4, 5])
-      const p = compaction.currentEngine.renderImmutableSummaries('window-2n-1')
+      await runTurn(6)
+      expect(compaction.currentEngine.archivedTurns('window-2n')).toEqual([1, 2, 3])
+      expect(compaction.currentEngine.hotTurns('window-2n')).toEqual([4, 5, 6])
+      const p = compaction.currentEngine.renderImmutableSummaries('window-2n')
       expect(p).toContain('<turn_summary turn="1">')
       expect(p).toContain('<turn_summary turn="3">')
       expect(p).not.toContain('<turn_summary turn="4">')

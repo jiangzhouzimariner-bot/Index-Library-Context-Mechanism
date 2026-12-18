@@ -105,9 +105,10 @@
 
 ### 窗口轮换
 
-- **`freeze`（默认）。** 热窗口原文区容量上限严格为 **`2n - 1`** 轮（`n = hotWindowTurns`）。
-  未满时只追加不改前缀；攒满 `2n - 1` 轮时一次性把最老的 `n` 轮冻结为一级摘要，其余保持原文。
-  前缀因此最多每 `n` 轮变化一次 —— 这正是前缀 KV Cache 想要的。
+- **`freeze`（默认）。** 热窗口原文区容量上限严格为 **`2n`** 轮（`n = hotWindowTurns`）。
+  未满时只追加不改前缀；第 `2n` 轮跑完后一次性把最老的 `n` 轮冻结为一级摘要，最新 `n` 轮保持原文。
+  此后每过 `n` 轮（`3n`、`4n` …）再冻结下一批 `n` 轮。
+  前缀因此每 `n` 轮才变化一次 —— 这正是前缀 KV Cache 想要的。
 - **`rolling`。** 每轮归档最旧一轮，窗口保持恒定。更省 Token，但前缀每轮都变 ——
   **必定导致 KV Cache 命中率大幅下降**。
 
@@ -204,8 +205,8 @@ dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
 
 | 配置 | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- |
-| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` 保持前缀字节稳定（`2n - 1` 批量冻结）；`rolling` 逐轮滑动（缓存命中率必定大幅下降） |
-| `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；`freeze` 模式下窗口上限 `2n - 1` 轮，攒满后一次性冻结最老 `n` 轮 |
+| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` 保持前缀字节稳定（`2n` 批量冻结：第 `2n` 轮跑完时冻结前 `n` 轮）；`rolling` 逐轮滑动（缓存命中率必定大幅下降） |
+| `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；`freeze` 模式下窗口上限 `2n` 轮，第 `2n` 轮跑完时一次性冻结最老 `n` 轮（之后每 `n` 轮一批） |
 | `indexMaxChars` | 整数 ≥ 16 | `200` | 单条不可变 Tier-1 摘要的硬字符上限 |
 | `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
 | `maxSessions` | 整数 ≥ 1 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
@@ -277,12 +278,12 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 
 | 文件 | 守住的性质 |
 | --- | --- |
-| `tests/kv-cache.test.ts` | 第 `k + 1` 批不可变区**逐字节以第 `k` 批开头**；`2n - 1` 冻结边界；前缀中无 `[weight`/动态字段 |
+| `tests/kv-cache.test.ts` | 第 `k + 1` 批不可变区**逐字节以第 `k` 批开头**；`2n` 冻结边界；前缀中无 `[weight`/动态字段 |
 | `tests/weights.test.ts` | `get_turn_raw` 只涨磁盘 `recall_count`；`[回读: Turn N]` 锚点；`open_library` 按回读排序且不抬高计数；`[库内回读权重: …]` pack 元数据快照 |
 | `tests/overflow.test.ts` | 无 80% 主动压缩；撞线全部压成一个库（旧库同级合并）；中断/漏采轮次先入库；零丢失 |
 | `tests/transient.test.ts` | 回读结果下一轮折叠；超 2 KiB 工具输出落盘 |
 | `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、极简工具 Schema |
-| `tests/engine.test.ts` | 账本不可变、`2n - 1` 冻结节奏、rolling、库、选项校验 |
+| `tests/engine.test.ts` | 账本不可变、`2n` 冻结节奏、rolling、库、选项校验 |
 | `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
 | `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底 |
 | `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；2 KiB 归档与 `read_archived_output` 分页；`get_turn_raw` 错误路径 |

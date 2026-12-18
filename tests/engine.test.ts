@@ -30,9 +30,9 @@ describe('IndexContextEngine: option resolution', () => {
     expect(() => resolveIndexContextOptions({ maxSessions: 0 })).toThrow(/maxSessions/)
   })
 
-  it('freeze capacity is exactly 2n - 1; rolling is n', () => {
+  it('freeze capacity is exactly 2n; rolling is n', () => {
     const freeze = resolveIndexContextOptions({ mode: 'freeze', hotWindowTurns: 4 })
-    expect(hotWindowCapacity(freeze)).toBe(7)
+    expect(hotWindowCapacity(freeze)).toBe(8)
     const rolling = resolveIndexContextOptions({ mode: 'rolling', hotWindowTurns: 4 })
     expect(hotWindowCapacity(rolling)).toBe(4)
   })
@@ -94,43 +94,47 @@ describe('IndexContextEngine: cold ledger and raw turns', () => {
   })
 })
 
-describe('IndexContextEngine: freeze (2n-1) vs rolling window rhythm', () => {
-  it('freeze fills to 2n-1 and then freezes the oldest n at once', () => {
+describe('IndexContextEngine: freeze (2n) vs rolling window rhythm', () => {
+  it('freeze fills to 2n and freezes the oldest n at the end of turn 2n', () => {
     const root = makeTempDir()
     try {
-      // n = 3 -> capacity 5; on the 5th ingest the oldest 3 freeze.
+      // n = 3 -> capacity 6; on the 6th ingest (2n) the oldest 3 freeze.
       const engine = newEngine({ mode: 'freeze', hotWindowTurns: 3 }, root)
-      for (let turn = 1; turn <= 4; turn += 1) {
+      for (let turn = 1; turn <= 5; turn += 1) {
         const decision = engine.ingestTurn('s', makeRawTurn(turn, { finalAssistantText: `<turn_index>idx ${turn}</turn_index>` }))
         expect(decision.turnIds).toEqual([])
       }
-      expect(engine.hotTurns('s')).toEqual([1, 2, 3, 4])
-      // The 5th turn reaches 2n-1 = 5: turns 1-3 freeze, turns 4-5 stay hot.
-      const decision = engine.ingestTurn('s', makeRawTurn(5, { finalAssistantText: '<turn_index>idx 5</turn_index>' }))
+      expect(engine.hotTurns('s')).toEqual([1, 2, 3, 4, 5])
+      // The 6th turn reaches 2n = 6: turns 1-3 freeze, turns 4-6 stay hot.
+      const decision = engine.ingestTurn('s', makeRawTurn(6, { finalAssistantText: '<turn_index>idx 6</turn_index>' }))
       expect(decision.reason).toBe('freeze')
       expect(decision.turnIds).toEqual([1, 2, 3])
-      expect(engine.hotTurns('s')).toEqual([4, 5])
+      expect(engine.hotTurns('s')).toEqual([4, 5, 6])
       expect(engine.archivedTurns('s')).toEqual([1, 2, 3])
-      // Grow back to 2n-1 = 5 again (4,5,6,7,8): turns 6 and 7 do not freeze,
-      // turn 8 makes five hot turns and freezes the oldest three (4,5,6).
-      expect(engine.ingestTurn('s', makeRawTurn(6, { finalAssistantText: '<turn_index>idx 6</turn_index>' })).turnIds).toEqual([])
+      // Grow back to 2n = 6 again (4,5,6,7,8,9): turns 7 and 8 do not freeze,
+      // turn 9 (3n) makes six hot turns and freezes the oldest three (4,5,6).
       expect(engine.ingestTurn('s', makeRawTurn(7, { finalAssistantText: '<turn_index>idx 7</turn_index>' })).turnIds).toEqual([])
-      expect(engine.hotTurns('s')).toEqual([4, 5, 6, 7])
-      const second = engine.ingestTurn('s', makeRawTurn(8, { finalAssistantText: '<turn_index>idx 8</turn_index>' }))
+      expect(engine.ingestTurn('s', makeRawTurn(8, { finalAssistantText: '<turn_index>idx 8</turn_index>' })).turnIds).toEqual([])
+      expect(engine.hotTurns('s')).toEqual([4, 5, 6, 7, 8])
+      const second = engine.ingestTurn('s', makeRawTurn(9, { finalAssistantText: '<turn_index>idx 9</turn_index>' }))
       expect(second.turnIds).toEqual([4, 5, 6])
-      expect(engine.hotTurns('s')).toEqual([7, 8])
+      expect(engine.hotTurns('s')).toEqual([7, 8, 9])
     } finally {
       cleanupTempDir(root)
     }
   })
 
-  it('freeze with hotWindowTurns=1 (capacity 1) freezes each turn as it arrives', () => {
+  it('freeze with hotWindowTurns=1 (capacity 2) freezes the previous turn when the next completes', () => {
     const root = makeTempDir()
     try {
       const engine = newEngine({ mode: 'freeze', hotWindowTurns: 1 }, root)
-      expect(engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: '<turn_index>one</turn_index>' })).turnIds).toEqual([1])
-      expect(engine.hotTurns('s')).toEqual([])
-      expect(engine.archivedTurns('s')).toEqual([1])
+      expect(engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: '<turn_index>one</turn_index>' })).turnIds).toEqual([])
+      expect(engine.hotTurns('s')).toEqual([1])
+      expect(engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: '<turn_index>two</turn_index>' })).turnIds).toEqual([1])
+      expect(engine.hotTurns('s')).toEqual([2])
+      expect(engine.ingestTurn('s', makeRawTurn(3, { finalAssistantText: '<turn_index>three</turn_index>' })).turnIds).toEqual([2])
+      expect(engine.hotTurns('s')).toEqual([3])
+      expect(engine.archivedTurns('s')).toEqual([1, 2])
     } finally {
       cleanupTempDir(root)
     }

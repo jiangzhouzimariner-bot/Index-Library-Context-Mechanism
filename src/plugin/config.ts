@@ -10,14 +10,14 @@ import type { IndexMode } from '../core/types.js'
 export interface Config {
   /**
    * `freeze` (default) keeps the prompt prefix byte-stable for KV Cache hits:
-   * the hot window fills to `2n - 1` turns, then freezes the oldest `n` in one
-   * shot. `rolling` slides the window every turn, which necessarily causes a big
-   * drop in prefix cache hit rate.
+   * the hot window fills to `2n` turns; when turn `2n` completes the oldest `n`
+   * freeze in one shot (and every `n` turns after). `rolling` slides the window
+   * every turn, which necessarily causes a big drop in prefix cache hit rate.
    */
   mode?: IndexMode
   /**
-   * Verbatim hot-window size `n`. In `freeze` mode the window holds up to
-   * `2n - 1` turns and archives the oldest `n` at once when full.
+   * Verbatim hot-window size `n`. In `freeze` mode the window holds up to `2n`
+   * turns and archives the oldest `n` at the end of turn `2n`.
    */
   hotWindowTurns?: number
   /** Hard character limit for one immutable Tier-1 turn summary produced from `<turn_index>`. */
@@ -40,13 +40,13 @@ export const Config: z<Config> = z.object({
   mode: z
     .union([z.const('freeze'), z.const('rolling')])
     .default('freeze')
-    .description('Window rhythm: "freeze" (default, KV-cache friendly: fill to 2n-1 turns then freeze the oldest n) or "rolling" (slide one turn at a time; this necessarily causes a big drop in KV cache hit rate).'),
+    .description('Window rhythm: "freeze" (default, KV-cache friendly: fill to 2n turns; when turn 2n completes, freeze the oldest n) or "rolling" (slide one turn at a time; this necessarily causes a big drop in KV cache hit rate).'),
   hotWindowTurns: z
     .number()
     .min(1)
     .step(1)
     .default(4)
-    .description('Verbatim hot-window size n. In freeze mode the window holds up to 2n-1 turns and freezes the oldest n in one shot when full.'),
+    .description('Verbatim hot-window size n. In freeze mode the window holds up to 2n turns and freezes the oldest n at the end of turn 2n.'),
   indexMaxChars: z
     .number()
     .min(16)

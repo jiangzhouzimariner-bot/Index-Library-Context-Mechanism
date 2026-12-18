@@ -2,7 +2,7 @@
  * Overflow / compaction ("撞线一锅端") tests.
  *
  * v1.0.0 rule: there is no percentage-based proactive pressure trigger. The
- * only background work is the freeze-window rotation (`2n - 1`). A collision —
+ * only background work is the freeze-window rotation (`2n`). A collision —
  * a provider context-window overflow or an explicit `/compact` — does:
  *
  * 1. adopt every turn still present in the log (including an interrupted one);
@@ -557,21 +557,21 @@ describe('overflow: collision replaces stale checkpoint nodes and works without 
     const compaction = ctx.compaction as IndexContextCompactionEngine
     const reply = (t: number) => `done ${t} <turn_index>summary ${t}</turn_index>`
 
-    // n=2 -> capacity 3: turn 3 freezes 1-2 (C1), turn 5 freezes 3-4 (C2).
-    for (let turn = 1; turn <= 5; turn += 1) {
+    // n=2 -> capacity 2n = 4: turn 4 freezes 1-2 (C1), turn 6 freezes 3-4 (C2).
+    for (let turn = 1; turn <= 6; turn += 1) {
       beginTurn(session, turn)
       await runPreStep(ctx, agent, turn)
       finishTurn(session, turn, 1, reply(turn))
     }
-    // Turn 6 pre-step projects the second freeze batch (C2).
-    beginTurn(session, 6)
-    await runPreStep(ctx, agent, 6)
+    // Turn 7 pre-step projects the second freeze batch (C2).
+    beginTurn(session, 7)
+    await runPreStep(ctx, agent, 7)
     const checkpointNodesBefore = [...session.surface.nodes]
       .map(seq => session.eventAt(seq))
       .filter(event => event?.type === 'user/message')
     expect(checkpointNodesBefore.length).toBe(2)
 
-    // Collision on turn 6: every summary is packed into lib_1-5; old nodes are folded away.
+    // Collision on turn 7: every summary is packed into lib_1-6; old nodes are folded away.
     expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
 
     const nodes = [...session.surface.nodes]
@@ -582,13 +582,13 @@ describe('overflow: collision replaces stale checkpoint nodes and works without 
     const text = checkpoints[0]?.type === 'user/message'
       ? checkpoints[0].data.content.map(block => block.type === 'text' ? block.text : '').join('')
       : ''
-    expect(text).toContain('lib_1-5 · turns 1-5 ·')
+    expect(text).toContain('lib_1-6 · turns 1-6 ·')
     expect(text).not.toContain('<turn_summary')
     // The stale library is gone: open_library on it explains the known library.
     const stale = compaction.currentEngine.openLibrary('merge-nodes', { libraryId: 'lib_1-4' })
     expect(stale.libraryId).toBeUndefined()
     expect(stale.text).toContain('Unknown library_id')
-    expect(stale.text).toContain('lib_1-5')
+    expect(stale.text).toContain('lib_1-6')
   })
 
   it('/compact works when the surface is already a single merged checkpoint (no hot turns, no pending)', async () => {

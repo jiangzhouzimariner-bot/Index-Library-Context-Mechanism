@@ -51,8 +51,8 @@
 
   <!-- Hot Window -->
   <rect x="24" y="306" width="596" height="74" rx="8" fill="#161b22" stroke="#8b949e"/>
-  <text class="sans" x="36" y="325" font-size="12" font-weight="700" fill="#e6edf3">Active Hot Window (Freeze 2n-1 / Rolling)</text>
-  <text class="mono" x="36" y="342" font-size="9.5" fill="#c9d1d9">freeze: fill to 2n-1 verbatim turns → freeze oldest n at once    rolling: slide every turn</text>
+  <text class="sans" x="36" y="325" font-size="12" font-weight="700" fill="#e6edf3">Active Hot Window (Freeze 2n / Rolling)</text>
+  <text class="mono" x="36" y="342" font-size="9.5" fill="#c9d1d9">freeze: fill to 2n verbatim turns → at turn 2n freeze first n    rolling: slide every turn</text>
   <text class="mono" x="36" y="357" font-size="9.5" fill="#c9d1d9">model writes &lt;turn_index&gt; → code captures it + [回读: Turn N] → immutable Tier-1 summary</text>
   <rect x="36" y="364" width="572" height="10" rx="2" fill="#21262d" stroke="#30363d"/>
   <text class="mono" x="46" y="372" font-size="8" fill="#d29922">DSH 2 KiB Tool Output Guard (post-execute → disk; native harnesses do this themselves)</text>
@@ -127,8 +127,8 @@
 
   <!-- Footer notes in right column -->
   <text class="sans" x="648" y="446" font-size="9.5" font-weight="700" fill="#8b949e">No proactive percentage pressure compaction.</text>
-  <text class="mono" x="648" y="461" font-size="8.5" fill="#8b949e">Freeze n=4 → window holds 2n-1 = 7 turns;</text>
-  <text class="mono" x="648" y="474" font-size="8.5" fill="#8b949e">turn 7 freezes turns 1-4 in one append.</text>
+  <text class="mono" x="648" y="461" font-size="8.5" fill="#8b949e">Freeze n=4 → window holds 2n = 8 turns;</text>
+  <text class="mono" x="648" y="474" font-size="8.5" fill="#8b949e">turn 8 freezes turns 1-4 in one append.</text>
   <text class="mono" x="648" y="487" font-size="8.5" fill="#8b949e">recall_count orders tool output + library name only.</text>
   <text class="mono" x="648" y="500" font-size="8.5" fill="#8b949e">Transcript tags never enter the prefix.</text>
 </svg>
