@@ -107,27 +107,44 @@ export function normalizeSessionEvents(events: readonly SessionEvent[]): TurnEve
   return normalized
 }
 
-/** Compute the owning turn of each event sequence by scanning turn boundaries. */
-export function computeTurnOfSeq(events: readonly SessionEvent[]): Map<number, number> {
-  const turnOfSeq = new Map<number, number>()
-  let current: number | null = null
-  for (const event of events) {
-    if (event.type === 'turn/start') current = event.data.turn
-    if (current !== null) turnOfSeq.set(event.seq, current)
-    if (event.type === 'turn/end') {
-      turnOfSeq.set(event.seq, event.data.turn)
-      current = null
+/**
+ * Resolve the owning turn of one surface node without materializing the full log.
+ *
+ * Assistant and tool-result events carry their turn directly; other message
+ * events walk back to the nearest turn boundary. Results are memoized per node
+ * seq when a cache is supplied.
+ */
+export function turnOfSurfaceNode(
+  session: Session,
+  seq: SessionSeq,
+  cache?: Map<number, number | undefined>,
+): number | undefined {
+  if (cache?.has(seq)) return cache.get(seq)
+  const event = session.eventAt(seq)
+  let turn: number | undefined
+  if (event?.type === 'assistant/message' || event?.type === 'tool/result'
+    || event?.type === 'turn/start' || event?.type === 'turn/end') {
+    turn = event.data.turn
+  } else if (event !== undefined) {
+    for (let cursor = Number(seq) - 1; cursor >= 0; cursor -= 1) {
+      const prior = session.eventAt(cursor as SessionSeq)
+      if (prior?.type === 'turn/start') {
+        turn = prior.data.turn
+        break
+      }
+      if (prior?.type === 'turn/end') break
     }
   }
-  return turnOfSeq
+  cache?.set(seq, turn)
+  return turn
 }
 
-/** Find the open turn number from the current event log, or null between turns. */
-export function findOpenTurn(events: readonly SessionEvent[]): number | null {
-  for (let index = events.length - 1; index >= 0; index -= 1) {
-    const event = events[index] as SessionEvent
-    if (event.type === 'turn/end') return null
-    if (event.type === 'turn/start') return event.data.turn
+/** Find the open turn by walking back from the log tail (no full snapshot copy). */
+export function findOpenTurnInSession(session: Session): number | null {
+  for (let cursor = Number(session.seq) - 1; cursor >= 0; cursor -= 1) {
+    const event = session.eventAt(cursor as SessionSeq)
+    if (event?.type === 'turn/end') return null
+    if (event?.type === 'turn/start') return event.data.turn
   }
   return null
 }
@@ -165,12 +182,6 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     this.options = options
   }
 
-  /** Replace the engine/options after a plugin config reload. */
-  reconfigure(engine: IndexContextEngine, options: ResolvedIndexContextOptions): void {
-    this.engine = engine
-    this.options = options
-  }
-
   /** Read the current engine instance (used by the plugin adapter). */
   get currentEngine(): IndexContextEngine {
     return this.engine
@@ -190,6 +201,11 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       this.pendingArchived.set(sessionId, set)
     }
     for (const turnId of turnIds) set.add(turnId)
+  }
+
+  /** Drop the pending-freeze marker for a session that is being disposed. */
+  clearPending(sessionId: string): void {
+    this.pendingArchived.delete(sessionId)
   }
 
   /** Whether one session has an unprojected freeze batch. */
@@ -365,7 +381,6 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   ): Promise<CompactionResult> {
     signal?.throwIfAborted()
     const session = agent.session
-    const events = session.snapshotEvents()
     const nodes = [...session.surface.nodes]
     const startIdx = nodes.indexOf(start)
     const endIdx = nodes.indexOf(end)
@@ -384,13 +399,13 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     if (!toolPairingBalancedAfter(session, end)) {
       throw new Error(`compactRegion: end seq ${end} is not a balanced boundary`)
     }
-    const owner = findOpenTurn(events)
+    const owner = findOpenTurnInSession(session)
     if (owner === null) throw new Error('compactRegion: no open turn — automatic compaction events must be enclosed in a turn')
-    const turnOfSeq = computeTurnOfSeq(events)
+    const turnCache = new Map<number, number | undefined>()
     const covered = new Set<number>()
     for (let index = startIdx; index <= endIdx; index += 1) {
       const seq = nodes[index] as SessionSeq
-      const turn = turnOfSeq.get(seq)
+      const turn = turnOfSurfaceNode(session, seq, turnCache)
       if (turn !== undefined) covered.add(turn)
     }
     const sessionId = String(session.id)
@@ -424,21 +439,19 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   ): CompactionResult | null {
     options.signal?.throwIfAborted()
     const sessionId = String(session.id)
-    const events = session.snapshotEvents()
     const nodes = [...session.surface.nodes]
     if (nodes.length === 0) return null
     // Folded turn ids across every library in the merged archive.
     const libraries = this.engine.libraries(sessionId)
     const folded = new Set<number>()
     for (const library of libraries) for (const turnId of library.turnIds) folded.add(turnId)
-    void packed
-    const turnOfSeq = computeTurnOfSeq(events)
+    const turnCache = new Map<number, number | undefined>()
     const isCheckpoint = (seq: SessionSeq): boolean => {
       const event = session.eventAt(seq)
       return event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)
     }
     const belongsToFolded = (seq: SessionSeq): boolean => {
-      const turn = turnOfSeq.get(seq)
+      const turn = turnOfSurfaceNode(session, seq, turnCache)
       return turn !== undefined && folded.has(turn)
     }
     let startIdx = 0
@@ -482,15 +495,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     if (endIdx < first) return null
     const shadowedSeqs = nodes.slice(first, endIdx + 1)
     const checkpointText = this.engine.renderCheckpoint(sessionId)
-    const owner = findOpenTurn(events)
+    const owner = findOpenTurnInSession(session)
     const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, {
       owner,
       ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
       ...options.signal === undefined ? {} : { signal: options.signal },
     })
-    // Record the mechanical recall weights this pack carried (the
-    // `[库内回读权重: …]` line), so the pack is reconstructable. The record is
-    // ignorable metadata and never enters the resident prefix.
+    // Record the mechanical recall-weight snapshot this deterministic pack carried
+    // (the `[库内回读权重: …]` line). It is ignorable metadata only: no LLM
+    // summarization happens and it never enters the resident prefix.
     const merged = packed.packedLibraries[0] ?? libraries[0]
     if (merged !== undefined) {
       try {
@@ -519,8 +532,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const pending = this.pendingArchived.get(sessionId)
     if (pending === undefined || pending.size === 0) return null
     signal?.throwIfAborted()
-    const events = session.snapshotEvents()
-    const turnOfSeq = computeTurnOfSeq(events)
+    const turnCache = new Map<number, number | undefined>()
     const nodes = [...session.surface.nodes]
     if (nodes.length === 0) return null
     let startIdx = 0
@@ -535,7 +547,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       const seq = nodes[index] as SessionSeq
       const event = session.eventAt(seq)
       if (event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)) continue
-      const turn = turnOfSeq.get(seq)
+      const turn = turnOfSurfaceNode(session, seq, turnCache)
       if (turn === undefined || !pending.has(turn)) continue
       if (first === -1) first = index
       last = index
@@ -563,7 +575,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       const seq = nodes[index] as SessionSeq
       const event = session.eventAt(seq)
       if (event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)) continue
-      const turn = turnOfSeq.get(seq)
+      const turn = turnOfSurfaceNode(session, seq, turnCache)
       if (turn !== undefined && pending.has(turn)) pendingTurns.add(turn)
     }
     if (pendingTurns.size === 0) {
@@ -574,7 +586,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     // collision batch (every turn folded) yields a library-only checkpoint and
     // a regular freeze batch yields the new Tier-1 tags. No heuristic needed.
     const checkpointText = this.engine.renderBatchCheckpoint(sessionId, [...pendingTurns])
-    const owner = findOpenTurn(events)
+    const owner = findOpenTurnInSession(session)
     const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, {
       owner,
       ...sourceCommandId === undefined ? {} : { sourceCommandId },

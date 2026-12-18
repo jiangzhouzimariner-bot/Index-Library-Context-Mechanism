@@ -156,7 +156,12 @@ function generateSummaryBody(
 
 /** Make sure summary text cannot terminate the checkpoint tag that carries it. */
 export function sanitizeSummaryBody(text: string): string {
-  return text.replace(/<\/turn_summary/gi, '<\\/turn_summary')
+  return text
+    .replace(/<\/turn_summary/gi, '<\\/turn_summary')
+    .replace(/<\/immutable_turn_summaries>/gi, '<\\/immutable_turn_summaries>')
+    .replace(/<\/index_context_checkpoint>/gi, '<\\/index_context_checkpoint>')
+    .replace(/<\/library_index>/gi, '<\\/library_index>')
+    .replace(/<\/library_note>/gi, '<\\/library_note>')
 }
 
 /**

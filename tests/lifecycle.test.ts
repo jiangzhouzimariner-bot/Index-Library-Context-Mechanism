@@ -26,6 +26,7 @@ import {
   finishTurn,
   makeTempDir,
   mountHarness,
+  simulateTurn,
   derivedText,
   cleanupTempDir,
   type PluginTestHarness,
@@ -45,22 +46,24 @@ describe('plugin lifecycle: exports and Config schema', () => {
     expect(typeof plugin.Config).toBe('function')
   })
 
-  it('Config applies documented defaults: mode=freeze, hotWindowTurns=4, indexMaxChars=200, strictGrounding=true', () => {
+  it('Config applies documented defaults: mode=freeze, hotWindowTurns=4, indexMaxChars=200, strictGrounding=true, maxSessions=32', () => {
     const defaults = ConfigSchema({})
     expect(defaults).toEqual({
       mode: 'freeze',
       hotWindowTurns: 4,
       indexMaxChars: 200,
       strictGrounding: true,
+      maxSessions: 32,
     })
   })
 
   it('Config accepts both modes and custom numbers', () => {
-    expect(ConfigSchema({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 120, strictGrounding: false })).toEqual({
+    expect(ConfigSchema({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 120, strictGrounding: false, maxSessions: 8 })).toEqual({
       mode: 'rolling',
       hotWindowTurns: 2,
       indexMaxChars: 120,
       strictGrounding: false,
+      maxSessions: 8,
     })
   })
 
@@ -255,6 +258,25 @@ describe('plugin lifecycle: unload cleanup leaves no residue', () => {
     const section = (await ctx.systemPrompt.assemble({})).sections.find(item => item.name === PROMPT_SECTION_NAME)
     expect(section).toBeDefined()
     await (again as unknown as { dispose(): Promise<void> }).dispose()
+  })
+})
+
+describe('plugin lifecycle: session disposal frees in-memory state', () => {
+  it('flushes the snapshot and drops the engine state when a live session is detached', async () => {
+    const harness = await mountHarness(plugin, { mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 120 }, { sessionId: 'dispose-session' })
+    harnesses.push(harness)
+    const { ctx, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+    await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>dispose summary one</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>dispose summary two</turn_index>' })
+    expect(compaction.currentEngine.hasSession('dispose-session')).toBe(true)
+
+    // Detaching the live session emits `session/disposed`.
+    harness.detach()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(compaction.currentEngine.hasSession('dispose-session')).toBe(false)
+    const snapshot = await compaction.currentEngine.archive.readSessionSnapshot('dispose-session', 'index-session.json')
+    expect(snapshot).toBeDefined()
   })
 })
 

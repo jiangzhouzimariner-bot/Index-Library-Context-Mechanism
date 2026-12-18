@@ -71,9 +71,9 @@ export function createIndexContextTools(engine: IndexContextEngine): ToolDefinit
       const sessionId = sessionIdOf(exec)
       const libraryId = args.library_id.trim()
       const result = engine.openLibrary(sessionId, { libraryId })
-      // Opening a library is a read-back: it bumps the disk recall counters of
-      // the turns it returns, never a summary byte.
-      for (const turnId of result.matchedTurnIds) engine.readBack(sessionId, turnId)
+      // Expanding a library is a directory lookup, not a read-back of any single
+      // turn: it must not bump the disk recall counters of every turn inside.
+      // Individual recall counts move only on `get_turn_raw`.
       return {
         found: result.libraryId !== undefined,
         library_id: libraryId,

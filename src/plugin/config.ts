@@ -1,5 +1,5 @@
 /**
- * Plugin configuration schema: three minimal knobs plus the grounding switch.
+ * Plugin configuration schema: window/memory knobs, the grounding switch, and maxSessions.
  *
  * @module dsh-plugin-index-context/plugin/config
  */
@@ -27,6 +27,12 @@ export interface Config {
    * Set to `false` to keep only the `<turn_index>` contract.
    */
   strictGrounding?: boolean
+  /**
+   * Maximum number of session states kept in memory at once. The oldest
+   * session is evicted (its snapshot is persisted to disk) when a new session
+   * would exceed the cap. Defaults to 32.
+   */
+  maxSessions?: number
 }
 
 /** Schemastery schema (Cordis validates plugin config against this). */
@@ -51,6 +57,12 @@ export const Config: z<Config> = z.object({
     .boolean()
     .default(true)
     .description('Inject the strict anti-hallucination rule (read the cold ledger instead of guessing). Set false to keep only the <turn_index> contract.'),
+  maxSessions: z
+    .number()
+    .min(1)
+    .step(1)
+    .default(32)
+    .description('Maximum number of session states kept in memory at once; the oldest session is evicted to disk when a new one would exceed the cap.'),
 })
 
 /** Constant DSH compatibility-layer threshold for tool output archiving (2 KiB). */

@@ -28,6 +28,7 @@ import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -65,6 +66,7 @@ function toOptions(config: IndexContextConfig): ResolvedIndexContextOptions {
     hotWindowTurns: config.hotWindowTurns ?? 4,
     indexMaxChars: config.indexMaxChars ?? 200,
     toolOutputMaxBytes: TOOL_OUTPUT_MAX_BYTES,
+    maxSessions: config.maxSessions ?? 32,
   }
 }
 
@@ -72,6 +74,10 @@ function toOptions(config: IndexContextConfig): ResolvedIndexContextOptions {
 interface SessionTracker {
   builder?: RawTurnBuilder
   lastTurn?: RawTurnRecord
+  /** Seq of the open turn's `turn/start` event; bounds the per-turn tag scan. */
+  turnStartSeq?: number
+  /** callId -> tool name for every tool call seen in this session. */
+  callNames: Map<string, string>
   /** Turns this open turn has read back, captured from retrieval tool calls. */
   recalledTurnIds: number[]
   /** callId -> turn_id requested via get_turn_raw during the open turn. */
@@ -99,7 +105,21 @@ function defaultDataRoot(): string {
  */
 export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const options = toOptions(config)
-  const engine = new IndexContextEngine(options, new ToolOutputArchive(`${defaultDataRoot()}/archive`))
+  const archive = new ToolOutputArchive(`${defaultDataRoot()}/archive`)
+  const warn = (message: string): void => {
+    try {
+      ctx.logger.warn(message)
+    } catch {
+      // Logging must never break the plugin.
+    }
+  }
+  // An evicted session hands its compact snapshot here so memory stays bounded
+  // while the session can still be restored from disk on its next event.
+  const engine = new IndexContextEngine(options, archive, snapshot => {
+    void archive.writeSessionSnapshot(snapshot.sessionId, SNAPSHOT_NAME, snapshot).catch((error: unknown) => {
+      warn(`index-context: failed to persist evicted session snapshot: ${String(error)}`)
+    })
+  })
 
   // `CompactionEngine` extends Cordis `Service`, so construction provides
   // `ctx.compaction` on this plugin's fiber and unload removes it automatically.
@@ -132,12 +152,13 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const trackers = new Map<string, SessionTracker>()
   const stateReady = new Map<string, Promise<void>>()
   const persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  let gate: Promise<unknown> = Promise.resolve()
+  /** Per-session serialization chains so one slow archive write never blocks another session. */
+  const gates = new Map<string, Promise<unknown>>()
 
   const trackerOf = (sessionId: string): SessionTracker => {
     let tracker = trackers.get(sessionId)
     if (tracker === undefined) {
-      tracker = { recalledTurnIds: [], rawCalls: new Map() }
+      tracker = { recalledTurnIds: [], rawCalls: new Map(), callNames: new Map() }
       trackers.set(sessionId, tracker)
     }
     return tracker
@@ -146,7 +167,9 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const writeSnapshotNow = (sessionId: string): void => {
     const snapshot = engine.snapshotSession(sessionId)
     if (snapshot === undefined) return
-    void engine.archive.writeSessionSnapshot(sessionId, SNAPSHOT_NAME, snapshot).catch(() => {})
+    void archive.writeSessionSnapshot(sessionId, SNAPSHOT_NAME, snapshot).catch((error: unknown) => {
+      warn(`index-context: failed to write session snapshot for ${sessionId}: ${String(error)}`)
+    })
   }
 
   const persistSnapshot = (sessionId: string): void => {
@@ -160,22 +183,32 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   }
 
   const ensureState = (sessionId: string): Promise<void> => {
+    if (engine.hasSession(sessionId)) return Promise.resolve()
     let ready = stateReady.get(sessionId)
     if (ready === undefined) {
       ready = (async () => {
-        if (engine.hasSession(sessionId)) return
-        const snapshot = await engine.archive.readSessionSnapshot(sessionId, SNAPSHOT_NAME)
+        const snapshot = await archive.readSessionSnapshot(sessionId, SNAPSHOT_NAME)
         if (snapshot !== undefined) engine.restoreSession(snapshot)
       })()
       stateReady.set(sessionId, ready)
     }
-    return ready
+    return ready.finally(() => {
+      // Drop the memoized promise so a session that gets evicted later can be
+      // restored from disk again on its next event.
+      if (stateReady.get(sessionId) === ready) stateReady.delete(sessionId)
+    })
   }
 
-  const serialize = async <T>(work: () => Promise<T>): Promise<T> => {
-    const next = gate.then(work, work)
-    gate = next.then(() => undefined, () => undefined)
-    return next
+  const serialize = async <T>(sessionId: string, work: () => Promise<T>): Promise<T> => {
+    const previous = gates.get(sessionId) ?? Promise.resolve()
+    const next = previous.then(work, work)
+    const tail = next.then(() => undefined, () => undefined)
+    gates.set(sessionId, tail)
+    try {
+      return await next
+    } finally {
+      if (gates.get(sessionId) === tail) gates.delete(sessionId)
+    }
   }
 
   // ─────────────────────── Tool output truncation interceptor ───────────────────────
@@ -192,7 +225,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     if (utf8Bytes <= options.toolOutputMaxBytes) return next()
     const sessionId = String(session.id)
     await ensureState(sessionId)
-    const decision = await serialize(() => engine.ingestToolOutput(sessionId, {
+    const decision = await serialize(sessionId, () => engine.ingestToolOutput(sessionId, {
       toolName: exec.name,
       callId: String(exec.callId),
       text: wireText,
@@ -206,8 +239,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   // ─────────────────────── Turn ingestion (synchronous, memory-only) ───────────────────────
 
   /** Find assistant message seqs of a turn whose text contains a `<turn_index>` block. */
-  const taggedAssistantSeqs = (session: Session, turnId: number): number[] => {
-    const events = session.snapshotEvents()
+  const taggedAssistantSeqs = (session: Session, turnId: number, fromSeq: number | undefined): number[] => {
+    const events = fromSeq === undefined
+      ? session.snapshotEvents()
+      : session.snapshotEvents(SessionLogOffset(fromSeq))
     const seqs: number[] = []
     for (let index = events.length - 1; index >= 0; index -= 1) {
       const event = events[index] as SessionEvent
@@ -238,6 +273,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       case 'turn/start': {
         tracker.builder = createRawTurnBuilder(sessionId, event.data.turn)
         tracker.builder.startedAt = event.time
+        tracker.turnStartSeq = event.seq
         tracker.recalledTurnIds = []
         tracker.rawCalls.clear()
         break
@@ -261,6 +297,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
         const builder = tracker.builder
         if (builder === undefined) break
         const callId = String(event.data.callId)
+        tracker.callNames.set(callId, event.data.name)
         builder.toolCalls.push({ callId, name: event.data.name, arguments: event.data.arguments })
         builder.transcript.push({ role: 'tool-call', text: event.data.arguments, toolName: event.data.name, callId })
         // Mechanically capture which historical turn this turn read back: the
@@ -313,7 +350,9 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       }
       case 'turn/end': {
         const builder = tracker.builder
+        const turnStartSeq = tracker.turnStartSeq
         tracker.builder = undefined
+        tracker.turnStartSeq = undefined
         if (builder === undefined) break
         builder.endedAt = event.time
         builder.recalledTurnIds = [...new Set(tracker.recalledTurnIds)].sort((a, b) => a - b)
@@ -323,17 +362,18 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
         const record = finalizeRawTurn(builder)
         tracker.recalledTurnIds = []
         tracker.rawCalls.clear()
-        // Capture the strip targets synchronously for THIS turn before another
-        // turn/end can overwrite any tracker state.
-        const stripSeqs = taggedAssistantSeqs(session, record.turnId)
+        // Capture the strip targets for THIS turn only (bounded to the events
+        // since this turn's start), before another turn can overwrite state.
+        const stripSeqs = taggedAssistantSeqs(session, record.turnId, turnStartSeq)
         try {
           if (!engine.hasRawTurn(sessionId, record.turnId)) {
             const decision = engine.ingestTurn(sessionId, record)
             if (decision.turnIds.length > 0) compactEngine.markPending(sessionId, decision.turnIds)
           }
           persistSnapshot(sessionId)
-        } catch {
-          // Ingestion failures must never break the end of a turn.
+        } catch (error: unknown) {
+          // Ingestion failures must never break the end of a turn, but log them once.
+          warn(`index-context: turn ingestion failed for session ${sessionId}: ${String(error)}`)
         }
         // A session append cannot reenter the publication of another append, so the
         // ignorable strip record is written on a microtask after the turn/end commit.
@@ -362,11 +402,12 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     try {
       const price = (message: Parameters<IndexContextCompactionEngine['priceMessage']>[0]): number => compactEngine.priceMessage(message)
       // 1) Fold transient read-backs from earlier turns into compact placeholders.
-      if (turn > 1) foldTransientReads(session, engine, turn, price)
+      if (turn > 1) foldTransientReads(session, engine, turn, price, trackers.get(sessionId)?.callNames)
       // 2) Project any pending freeze batch into a durable surface checkpoint.
       compactEngine.flushPending(session, signal)
-    } catch {
-      // Pre-step housekeeping is best-effort; continue the step even if it fails.
+    } catch (error: unknown) {
+      // Pre-step housekeeping is best-effort; log the failure and continue the step.
+      warn(`index-context: pre-step housekeeping failed for session ${sessionId}: ${String(error)}`)
     }
     return next()
   }), 'index-context pre-step')
@@ -387,11 +428,31 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
         },
       }, 'context-overflow', signal)
       if (result !== null) return { kind: 'retry' as const }
-    } catch {
+    } catch (error: unknown) {
       // Fall through to default handling.
+      warn(`index-context: overflow recovery failed for session ${sessionId}: ${String(error)}`)
     }
     return next()
   }), 'index-context overflow recovery')
+
+  // ─────────────────────── Session disposal: free memory ───────────────────────
+  // A disposed session is no longer live in the store; flush its snapshot through
+  // the eviction path and drop every per-session bookkeeping entry.
+
+  ctx.effect(() => ctx.on('session/disposed', (session: Session) => {
+    const sessionId = String(session.id)
+    const timer = persistTimers.get(sessionId)
+    if (timer !== undefined) {
+      clearTimeout(timer)
+      persistTimers.delete(sessionId)
+    }
+    // evictSession() hands the compact snapshot to onEvict, which writes it to disk.
+    engine.evictSession(sessionId)
+    trackers.delete(sessionId)
+    stateReady.delete(sessionId)
+    gates.delete(sessionId)
+    compactEngine.clearPending(sessionId)
+  }), 'index-context session disposal')
 
   // ─────────────────────── Unload cleanup ───────────────────────
 
@@ -401,6 +462,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     for (const sessionId of engine.sessionIds()) writeSnapshotNow(sessionId)
     trackers.clear()
     stateReady.clear()
+    gates.clear()
   }, 'index-context unload cleanup')
 }
 

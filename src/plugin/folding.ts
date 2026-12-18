@@ -35,6 +35,9 @@ export type MessagePricer = (message: Message) => number
  * @param engine - indexed-context engine used for the placeholder text.
  * @param currentTurn - the turn that is about to start; only earlier turns fold.
  * @param price - message pricing for the shadow-price event.
+ * @param callNames - optional session-wide cache of `callId -> tool name`.
+ *   When supplied the event log is not rescanned; a cache miss falls back to
+ *   one log scan and fills the cache for later turns.
  * @returns number of folded tool results.
  */
 export function foldTransientReads(
@@ -42,11 +45,23 @@ export function foldTransientReads(
   engine: IndexContextEngine,
   currentTurn: number,
   price: MessagePricer,
+  callNames?: Map<string, string>,
 ): number {
-  const events = session.snapshotEvents()
-  const callNames = new Map<string, string>()
-  for (const event of events) {
-    if (event.type === 'tool/call') callNames.set(String(event.data.callId), event.data.name)
+  let fallbackNames: Map<string, string> | undefined
+  const nameOf = (callId: string): string | undefined => {
+    const cached = callNames?.get(callId)
+    if (cached !== undefined) return cached
+    if (fallbackNames === undefined) {
+      fallbackNames = new Map<string, string>()
+      for (const event of session.snapshotEvents()) {
+        if (event.type === 'tool/call') {
+          const id = String(event.data.callId)
+          fallbackNames.set(id, event.data.name)
+          callNames?.set(id, event.data.name)
+        }
+      }
+    }
+    return fallbackNames.get(callId)
   }
   const nodes = [...session.surface.nodes]
   let folded = 0
@@ -55,7 +70,7 @@ export function foldTransientReads(
     if (event?.type !== 'tool/result') continue
     if (event.data.turn >= currentTurn) continue
     const message = event.data.message
-    const toolName = callNames.get(String(message.source.callId))
+    const toolName = nameOf(String(message.source.callId))
     if (toolName === undefined || !TRANSIENT_READ_TOOLS.has(toolName)) continue
     const text = extractTextContent(message.content)
     if (text.startsWith(FOLDED_PREFIX)) continue

@@ -75,10 +75,11 @@ that ships both primitives.
   the model: when this turn read back older turns through `get_turn_raw`, the summary
   starts with `[回读: Turn 3, Turn 12]`. Once frozen into the prefix a Tier-1 summary is
   never edited, reworded, reordered, or annotated with a changing score.
-- **Tier-2 — library (no parent).** A high-density, name-carrying digest of a contiguous
-  Tier-1 range. Libraries only merge **sideways** — there is no directory above them.
-  A library line is what stays resident in the prefix:
-  `lib_1-8 · turns 1-8 · <dense library name>`.
+- **Tier-2 — library (no parent).** A named grouping of a contiguous Tier-1 range: every member
+  summary is kept verbatim, and the library name is a deterministic concatenation of the
+  highest-recall summaries (zero LLM involvement). Libraries only merge **sideways** — there is
+  no directory above them. A library line is what stays resident in the prefix:
+  `lib_1-8 · turns 1-8 · <library name>`.
 
 ### Byte-locked prefix layout (no dynamic field before a summary)
 
@@ -109,13 +110,15 @@ The plugin deliberately has **no weight decay** and **no background re-sorting**
 
 1. **Write-time anchor.** A new Tier-1 summary begins with the code-authored
    `[回读: Turn X, …]` naming the turns this turn read back.
-2. **Silent disk counter.** Any read of an archived turn (`get_turn_raw`, or expanding a
-   library) increments only that turn's `recall_count` on disk. No old summary is
-   rewritten; no score is ever printed in the resident prefix.
-3. **Collision-time only.** A library pack reads those counters and prefixes the material
-   it compacts with `[库内回读权重: Turn 12 (被回读 5次), Turn 3 (被回读 2次)]`, so a
-   summarizing model keeps high-recall content faithful and folds zero-recall content
-   hard. Recall also orders tool output (`open_library` lists the most recalled first).
+2. **Silent disk counter.** An actual read-back of one archived turn (`get_turn_raw`)
+   increments only that turn's `recall_count` on disk. Expanding a library is a directory
+   lookup and does not bump any single turn's counter. No old summary is rewritten; no
+   score is ever printed in the resident prefix.
+3. **Collision-time only.** A library pack is a deterministic, zero-LLM merge: every
+   Tier-1 summary stays verbatim and is merged sideways into **one** library; the library
+   name is assembled from the highest-recall summaries, and the counters are snapshotted
+   as ignorable pack metadata (`[库内回读权重: …]`). Recall also orders tool output
+   (`open_library` lists the most recalled first).
 
 ### Window rotation
 
@@ -138,8 +141,9 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
    cannot silently destroy it. A turn that opened but recorded nothing is skipped; a
    recovered turn is flagged `partial` and its fallback summary says
    `(turn was interrupted before it finished)`.
-1. **Weighted pack.** Every Tier-1 summary, together with any existing Tier-2 library, is
-   merged sideways into **one** library, guided by the disk `recall_count` weights.
+1. **Deterministic pack.** Every Tier-1 summary, together with any existing Tier-2 library, is
+   merged sideways into **one** library; the library name is ranked by the disk
+   `recall_count` counters and no summary text is rewritten by an LLM.
 2. **Raw → index.** Every hot turn still injected is frozen into a Tier-1 summary and
    folded into that library.
 3. **Replacement.** Every earlier checkpoint node plus the folded turn nodes (the whole
@@ -156,8 +160,8 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
 ## Install
 
 ```bash
-# from GitHub
-dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism
+# from GitHub (the #For-DSH fragment is required: the default branch main is not the dsh build)
+dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # from a local checkout (development)
 dsh plugin --profile web add link:D:\dsh-plugin-index-context
@@ -182,7 +186,7 @@ which this plugin provides.
 > package's `prepare` script, and pnpm blocks build scripts until you allow them. If
 > `dsh plugin add` fails, copy the exact package key pnpm printed into `allowBuilds` in
 > `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:`
-> installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra.
+> installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra. At runtime the plugin also needs `@deepseek-ai/dsh-session-store` and `@deepseek-ai/dsh-commands`, which ship with dsh; both are declared as peer dependencies.
 
 ### Manual wiring (if you compose profiles by hand)
 
@@ -236,10 +240,11 @@ which this plugin provides.
 | `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in `freeze` mode the window holds `2n - 1` turns and freezes the oldest `n` at once |
 | `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary |
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
+| `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
 
 Internal constant (deliberately not exposed): DSH compatibility tool-output archive
-threshold **2 KiB**. Changing the config at runtime re-creates the compaction backend in
-place (Cordis `fiber.update`) without duplicating tools or prompt sections.
+threshold **2 KiB**. Changing the config at runtime makes Cordis reload this plugin
+(re-creating the engine and compaction backend) without duplicating tools or prompt sections.
 
 ---
 
@@ -289,6 +294,9 @@ $DSH_HOME/plugins/index-context/archive/        # or ~/.dsh/plugins/index-contex
 
 The snapshot is written with a 50 ms debounce and flushed on unload; on re-mount the
 engine restores it lazily, so a restart never re-ingests a turn or loses a recall count.
+Snapshots are compact JSON (no redundant `transcript` or re-derivable `frozenTag`). At most
+`maxSessions` session states stay in memory; the oldest is evicted to disk first, and a
+disposed session (`session/disposed`) is flushed and dropped from memory as well.
 
 ---
 
@@ -307,7 +315,7 @@ smoke import of the built entry on Node 22 and 24.
 | file | invariant |
 | --- | --- |
 | `tests/kv-cache.test.ts` | immutable region of batch `k + 1` **starts byte-for-byte with batch `k`**; `2n - 1` freeze boundary; no `[weight`/dynamic field in the prefix |
-| `tests/weights.test.ts` | `get_turn_raw` bumps disk `recall_count` only; `[回读: Turn N]` anchor; `open_library` ranks by recall; `[库内回读权重: …]` pack weights |
+| `tests/weights.test.ts` | `get_turn_raw` bumps disk `recall_count` only; `[回读: Turn N]` anchor; `open_library` ranks by recall without bumping counters; `[库内回读权重: …]` pack metadata snapshot |
 | `tests/overflow.test.ts` | no 80 % proactive compaction; collision packs everything into one library (old libraries merge sideways); interrupted/missed turns indexed first; zero loss |
 | `tests/transient.test.ts` | read-back results fold on the next turn; tool outputs over 2 KiB go to disk |
 | `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence, minimal tool schema |

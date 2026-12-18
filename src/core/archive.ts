@@ -105,7 +105,7 @@ export class ToolOutputArchive {
       payloadPath,
     }
     await writeFile(tmpPayload, body, 'utf8')
-    await writeFile(tmpMeta, JSON.stringify(meta, null, 2), 'utf8')
+    await writeFile(tmpMeta, JSON.stringify(meta), 'utf8')
     await rename(tmpPayload, payloadPath)
     await rename(tmpMeta, metaPath)
     const record: ArchivedToolRecord = {
@@ -132,8 +132,14 @@ export class ToolOutputArchive {
     try {
       const raw = await readFile(join(this.rootDir, '.index', `${archiveId}.json`), 'utf8')
       const meta = JSON.parse(raw) as ArchiveMeta
-      if (typeof meta?.payloadPath !== 'string' || !SAFE_ARCHIVE_ID.test(String(meta.archiveId))) return undefined
-      return meta
+      if (typeof meta?.sessionId !== 'string' || typeof meta?.payloadPath !== 'string') return undefined
+      if (String(meta.archiveId) !== archiveId) return undefined
+      // Never trust a stored absolute path: re-derive the payload path from the
+      // validated session id and archive id so a tampered metadata file cannot
+      // make the reader open an arbitrary file on disk.
+      const expected = join(this.sessionDir(meta.sessionId), `${archiveId}.txt`)
+      if (resolve(meta.payloadPath) !== resolve(expected)) return undefined
+      return { ...meta, payloadPath: expected }
     } catch {
       return undefined
     }
@@ -202,7 +208,9 @@ export class ToolOutputArchive {
     await mkdir(dir, { recursive: true })
     const path = join(dir, name)
     const tmp = join(dir, `.${name}.tmp`)
-    await writeFile(tmp, JSON.stringify(payload, null, 2), 'utf8')
+    // Compact JSON: snapshots are read back by code, never by humans, so the
+    // pretty-print indentation only wastes disk space and write time.
+    await writeFile(tmp, JSON.stringify(payload), 'utf8')
     await rename(tmp, path)
     return path
   }

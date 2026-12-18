@@ -33,6 +33,13 @@ export interface IndexContextOptions {
   indexMaxChars?: number
   /** Tool outputs whose UTF-8 size exceeds this many bytes are archived to disk. Defaults to 2048 (2 KiB). */
   toolOutputMaxBytes?: number
+  /**
+   * Upper bound on session states kept in memory at once. When a new session
+   * would exceed it, the earliest-created session is evicted and its compact
+   * snapshot is handed to the eviction listener so it can be persisted.
+   * Defaults to 32.
+   */
+  maxSessions?: number
 }
 
 /** Validated, fully defaulted engine options. */
@@ -41,11 +48,13 @@ export interface ResolvedIndexContextOptions {
   readonly hotWindowTurns: number
   readonly indexMaxChars: number
   readonly toolOutputMaxBytes: number
+  readonly maxSessions: number
 }
 
 export const DEFAULT_TOOL_OUTPUT_MAX_BYTES = 2048
 export const DEFAULT_HOT_WINDOW_TURNS = 4
 export const DEFAULT_INDEX_MAX_CHARS = 200
+export const DEFAULT_MAX_SESSIONS = 32
 
 /**
  * Resolve and validate engine options.
@@ -61,14 +70,17 @@ export function resolveIndexContextOptions(options: IndexContextOptions = {}): R
   const hotWindowTurns = options.hotWindowTurns ?? DEFAULT_HOT_WINDOW_TURNS
   const indexMaxChars = options.indexMaxChars ?? DEFAULT_INDEX_MAX_CHARS
   const toolOutputMaxBytes = options.toolOutputMaxBytes ?? DEFAULT_TOOL_OUTPUT_MAX_BYTES
+  const maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS
   assertIntegerRange('hotWindowTurns', hotWindowTurns, 1, 10_000)
   assertIntegerRange('indexMaxChars', indexMaxChars, 16, 100_000)
   assertIntegerRange('toolOutputMaxBytes', toolOutputMaxBytes, 256, 100_000_000)
+  assertIntegerRange('maxSessions', maxSessions, 1, 100_000)
   return Object.freeze({
     mode,
     hotWindowTurns,
     indexMaxChars,
     toolOutputMaxBytes,
+    maxSessions,
   })
 }
 

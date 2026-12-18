@@ -54,7 +54,7 @@ export const CHECKPOINT_NOTE = [
   'Turns after this checkpoint remain verbatim below.',
 ].join('\n')
 
-/** Render a single immutable Tier-1 summary tag line. */
+/** Render a single immutable Tier-1 summary tag line (text already sanitized by summarize). */
 export function renderFrozenSummaryTag(turnId: number, text: string): string {
   return renderTurnSummaryTag(turnId, text)
 }
@@ -77,7 +77,7 @@ export function condenseSummaryText(text: string, budget: number): string {
 export function renderLibraryBlock(libraries: readonly LibraryRecord[]): string {
   if (libraries.length === 0) return ''
   return libraries
-    .map(library => `${library.libraryId} · turns ${library.from}-${library.to} · ${library.name}`)
+    .map(library => `${library.libraryId} · turns ${library.from}-${library.to} · ${escapeCheckpointMarker(library.name)}`)
     .join('\n')
 }
 
@@ -92,7 +92,9 @@ export function renderCheckpointText(checkpoint: {
   readonly summaries: readonly ImmutableSummaryView[]
 }): string {
   const libraryBlock = renderLibraryBlock(checkpoint.libraries)
-  const summaryLines = checkpoint.summaries.map(summary => summary.frozenTag).join('\n')
+  const summaryLines = checkpoint.summaries
+    .map(summary => escapeCheckpointMarker(summary.frozenTag))
+    .join('\n')
   const lines: string[] = [CHECKPOINT_OPEN]
   if (libraryBlock.length > 0) {
     lines.push(LIBRARY_OPEN, libraryBlock, LIBRARY_CLOSE)
@@ -110,6 +112,7 @@ export function escapeCheckpointMarker(text: string): string {
     .replace(/<\/index_context_checkpoint>/gi, '<\\/index_context_checkpoint>')
     .replace(/<\/library_index>/gi, '<\\/library_index>')
     .replace(/<\/immutable_turn_summaries>/gi, '<\\/immutable_turn_summaries>')
+    .replace(/<\/library_note>/gi, '<\\/library_note>')
 }
 
 /**

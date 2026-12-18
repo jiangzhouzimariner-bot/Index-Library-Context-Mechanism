@@ -150,8 +150,11 @@ describe('mechanical recall: open_library ranks its own output by recall', () =>
     expect(opened.text).toContain('most recalled first')
     expect(opened.text).toContain('recalled 3x')
     expect(opened.text.indexOf('turn 2')).toBeLessThan(opened.text.indexOf('turn 1'))
-    // Reading the library is itself a read-back: its turns gain recall.
-    expect(compaction.currentEngine.recallCount('order-session', 1)).toBeGreaterThanOrEqual(1)
+    // Expanding a library is a directory lookup: it must NOT bump the per-turn
+    // recall counters of every turn inside, otherwise the weight signal flattens.
+    expect(compaction.currentEngine.recallCount('order-session', 1)).toBe(0)
+    expect(compaction.currentEngine.recallCount('order-session', 3)).toBe(0)
+    expect(compaction.currentEngine.recallCount('order-session', 2)).toBe(3)
   })
 
   it('pack prompt weights list the most recalled turns first', async () => {

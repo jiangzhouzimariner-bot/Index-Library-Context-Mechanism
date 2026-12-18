@@ -64,8 +64,9 @@
   （缺失时走确定性兜底提取器；中断的轮次生成带 `interrupted` 标记的摘要）。摘要的**第一个 token
   由代码硬写**，不是模型写的：本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是
   `[回读: Turn 3, Turn 12]`。一旦冻结进常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
-- **二级 Tier-2 —— 库（无上级目录）。** 高密度、带库名的 Tier-1 区间摘要。库只能**同级合并**，
-  上面没有目录。常驻前缀里显示的就是库行：`lib_1-8 · turns 1-8 · <高密度库名>`。
+- **二级 Tier-2 —— 库（无上级目录）。** 一个带库名的 Tier-1 区间编组：所有成员摘要原文无损保留，
+  库名由回读次数最高的几条摘要确定性拼接而成（零 LLM 参与）。库只能**同级合并**，
+  上面没有目录。常驻前缀里显示的就是库行：`lib_1-8 · turns 1-8 · <库名>`。
 
 ### 字节锁定前缀排布（摘要之前没有任何动态字段）
 
@@ -94,11 +95,12 @@
 插件**刻意不做权重衰减，也不做平时重排**：
 
 1. **写入时硬锚点。** 新的一级摘要以代码硬写的 `[回读: Turn X, …]` 开头，指明本轮回读过哪些历史轮次。
-2. **后台静默计数。** 任意历史轮次被回读（`get_turn_raw`，或展开库）时，**只**在其磁盘元数据上累加
-   `recall_count`。绝不回写旧摘要，绝不在常驻前缀里打印权重。
-3. **只在撞线压库时生效。** 压库时读取这些计数，在待压缩语料最开头机械写
-   `[库内回读权重: Turn 12 (被回读 5次), Turn 3 (被回读 2次)]`，让压库模型对高频回读内容优先保真、
-   对零回读内容大幅折叠。回读计数同样用于工具输出的排序（`open_library` 按回读次数从高到低列出）。
+2. **后台静默计数。** 实际回读某一历史轮次（`get_turn_raw`）时，**只**在其磁盘元数据上累加
+   `recall_count`。展开库只是目录查询，不会抬高任何单轮的计数。绝不回写旧摘要，绝不在常驻前缀里打印权重。
+3. **只在撞线压库时生效。** 压库是零 LLM 的确定性合并：所有一级摘要原文保留，同级合并成
+   **一个**二级库；库名按 `recall_count` 排序取最高回读的几条摘要拼接，同时把这些计数作为可忽略的
+   pack 元数据（`[库内回读权重: …]`）写入日志快照。回读计数同样用于工具输出的排序
+   （`open_library` 按回读次数从高到低列出）。
 
 ### 窗口轮换
 
@@ -117,8 +119,8 @@
    的中断轮次，或插件挂载前就结束的轮次 —— 会先被重建并采纳，保证替换 checkpoint 不会悄悄毁掉它。
    只打开了 `turn/start` 却没记录内容的空轮次会跳过；被恢复的轮次标记 `partial`，兜底摘要写明
    `(turn was interrupted before it finished)`。
-1. **加权压库。** 当前所有散落的一级摘要（若存在旧二级库则**同级合并**），结合磁盘 `recall_count`
-   权重，全部压成**一个**二级库。
+1. **确定性压库。** 当前所有散落的一级摘要（若存在旧二级库则**同级合并**）全部合并成**一个**
+   二级库；库名按磁盘 `recall_count` 排序生成，摘要原文不再经过 LLM 改写。
 2. **原文转索引。** 撞线时仍在上下文中的全部热窗口轮次冻结为一级摘要，折叠进该库。
 3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 被折叠的轮次节点）被替换为**一个**合并后的 checkpoint，只携带合并后的库区。常规 freeze 批次仍然永不重写旧 checkpoint —— 只有撞线才会把过期节点折叠掉，因此 `open_library` 不会遇到已被合并掉的库 id。
 4. **重试。** 因 provider 溢出触发时，让代理重试。
@@ -131,7 +133,7 @@
 
 ```bash
 # 从 GitHub 安装
-dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism
+dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # 本地检出（开发用）
 dsh plugin --profile web add link:D:\dsh-plugin-index-context
@@ -154,7 +156,7 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 > **从 git 安装要多一步。** `github:` 安装会通过包的 `prepare` 脚本从源码构建，而 pnpm 默认阻止
 > 构建脚本。若 `dsh plugin add` 失败，把 pnpm 打印的精确包名加到
 > `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml` 的 `allowBuilds` 下，再重跑命令。若是
-> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。
+> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。安装到 git 时**必须带 `#For-DSH`**：仓库默认分支是 `main`，面向 dsh 的代码只存在于 `For-DSH` 分支。插件运行时还依赖随 dsh 发布的 `@deepseek-ai/dsh-session-store` 与 `@deepseek-ai/dsh-commands`，二者已声明在 `peerDependencies` 中，由 dsh profile 提供。
 
 ### 手工接线（不使用 bundle 机制时）
 
@@ -205,9 +207,10 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；`freeze` 模式下窗口上限 `2n - 1` 轮，攒满后一次性冻结最老 `n` 轮 |
 | `indexMaxChars` | 整数 ≥ 16 | `200` | 单条不可变 Tier-1 摘要的硬字符上限 |
 | `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
+| `maxSessions` | 整数 ≥ 1 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
 
-内部常量（有意不暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**。运行时修改配置会通过 Cordis
-`fiber.update` 就地重建压缩后端，不会重复注册工具或提示段。
+内部常量（有意不暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**。运行时修改配置会让 Cordis
+重新加载本插件（重新构造引擎与压缩后端），不会重复注册工具或提示段。
 
 ---
 
@@ -249,7 +252,9 @@ $DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-conte
 ```
 
 快照以 50 ms 去抖写入，并在卸载时 flush；重新挂载时惰性恢复，因此重启既不会重复 ingest 同一轮，
-也不会丢回读计数。
+也不会丢回读计数。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）。内存中最多
+保留 `maxSessions` 个会话状态，超出时淘汰最老的会话并先写盘；会话销毁（`session/disposed`）
+时也会写盘并释放其内存状态。
 
 ---
 
@@ -268,7 +273,7 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 | 文件 | 守住的性质 |
 | --- | --- |
 | `tests/kv-cache.test.ts` | 第 `k + 1` 批不可变区**逐字节以第 `k` 批开头**；`2n - 1` 冻结边界；前缀中无 `[weight`/动态字段 |
-| `tests/weights.test.ts` | `get_turn_raw` 只涨磁盘 `recall_count`；`[回读: Turn N]` 锚点；`open_library` 按回读排序；`[库内回读权重: …]` 压库权重 |
+| `tests/weights.test.ts` | `get_turn_raw` 只涨磁盘 `recall_count`；`[回读: Turn N]` 锚点；`open_library` 按回读排序且不抬高计数；`[库内回读权重: …]` pack 元数据快照 |
 | `tests/overflow.test.ts` | 无 80% 主动压缩；撞线全部压成一个库（旧库同级合并）；中断/漏采轮次先入库；零丢失 |
 | `tests/transient.test.ts` | 回读结果下一轮折叠；超 2 KiB 工具输出落盘 |
 | `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化、极简工具 Schema |
