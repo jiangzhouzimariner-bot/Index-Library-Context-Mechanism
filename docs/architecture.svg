@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img" aria-label="Two-tier indexed context architecture: byte-locked prefix, hot window, cold ledger, and transient read-back tools">
   <title>Two-Tier Indexed Context Architecture (v1.0.0)</title>
-  <desc>System prompt, byte-locked prefix with Tier-2 libraries and append-only Tier-1 summaries, active hot window with DSH 2 KiB guard, lossless cold ledger with recall metadata and archived tool outputs, transient read-back tools, and on-overflow weighted pack.</desc>
+  <desc>System prompt, byte-locked prefix with Tier-2 libraries and append-only Tier-1 summaries, active hot window with DSH 2 KiB guard, lossless cold ledger with recall metadata and archived tool outputs, transient read-back tools, and on-overflow deterministic pack.</desc>
   <defs>
     <style>
       .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
@@ -89,9 +89,9 @@
 
   <!-- Step 1 -->
   <rect x="648" y="112" width="276" height="54" rx="5" fill="#21262d" stroke="#d29922"/>
-  <text class="sans" x="658" y="129" font-size="10.5" font-weight="700" fill="#e3b341">1 · Weighted Pack (recall_count)</text>
-  <text class="mono" x="658" y="143" font-size="8.5" fill="#c9d1d9">[库内回读权重: Turn 12 (被回读 5次), Turn 3 (被回读 2次)]</text>
-  <text class="mono" x="658" y="157" font-size="8.5" fill="#8b949e">high-recall keeps fidelity; zero-recall folds hard</text>
+  <text class="sans" x="658" y="129" font-size="10.5" font-weight="700" fill="#e3b341">1 · Deterministic Pack (zero LLM)</text>
+  <text class="mono" x="658" y="143" font-size="8.5" fill="#c9d1d9">library name ranked by recall_count; summaries verbatim</text>
+  <text class="mono" x="658" y="157" font-size="8.5" fill="#8b949e">[库内回读权重: …] is ignorable pack metadata only</text>
 
   <!-- Arrow 1 -> 2 -->
   <path d="M 786 166 L 786 180" fill="none" stroke="#d29922" stroke-width="1.6" marker-end="url(#arrowAccent)"/>
@@ -116,19 +116,19 @@
 
   <rect x="648" y="314" width="276" height="48" rx="5" fill="#21262d" stroke="#3fb950"/>
   <text class="sans" x="658" y="331" font-size="10.5" font-weight="700" fill="#7ee787">4 · Replacement Checkpoint (SurfaceOp)</text>
-  <text class="mono" x="658" y="345" font-size="8.5" fill="#c9d1d9">new library block + folded Tier-1 tags, one node</text>
+  <text class="mono" x="658" y="345" font-size="8.5" fill="#c9d1d9">one merged checkpoint; stale nodes folded away</text>
   <text class="mono" x="658" y="357" font-size="8.5" fill="#8b949e">returns { kind: 'retry' } to the agent</text>
 
-  <!-- Step 3b: single-turn over-limit ultimate fallback -->
+  <!-- Step 3b: unfinished turn at overflow -->
   <rect x="648" y="374" width="276" height="48" rx="5" fill="#21262d" stroke="#8b949e"/>
-  <text class="sans" x="658" y="391" font-size="10.5" font-weight="700" fill="#c9d1d9">Ultimate fallback: single turn still too large</text>
-  <text class="mono" x="658" y="405" font-size="8.5" fill="#8b949e">archive the running turn as a partial summary</text>
-  <text class="mono" x="658" y="417" font-size="8.5" fill="#8b949e">with `interrupted` marker, clear the window, continue</text>
+  <text class="sans" x="658" y="391" font-size="10.5" font-weight="700" fill="#c9d1d9">Unfinished turn still open at overflow</text>
+  <text class="mono" x="658" y="405" font-size="8.5" fill="#8b949e">adopted as partial before the replacement</text>
+  <text class="mono" x="658" y="417" font-size="8.5" fill="#8b949e">fallback summary notes it was interrupted</text>
 
   <!-- Footer notes in right column -->
   <text class="sans" x="648" y="446" font-size="9.5" font-weight="700" fill="#8b949e">No proactive percentage pressure compaction.</text>
   <text class="mono" x="648" y="461" font-size="8.5" fill="#8b949e">Freeze n=4 → window holds 2n-1 = 7 turns;</text>
   <text class="mono" x="648" y="474" font-size="8.5" fill="#8b949e">turn 7 freezes turns 1-4 in one append.</text>
-  <text class="mono" x="648" y="487" font-size="8.5" fill="#8b949e">Weights guide pack + read-side order only.</text>
+  <text class="mono" x="648" y="487" font-size="8.5" fill="#8b949e">recall_count orders tool output + library name only.</text>
   <text class="mono" x="648" y="500" font-size="8.5" fill="#8b949e">Transcript tags never enter the prefix.</text>
 </svg>

@@ -29,7 +29,7 @@ for both, and says so wherever it matters:
 
 | primitive | how this plugin emulates it | residual gap |
 | --- | --- | --- |
-| oversized tool output → disk | `tools/post-execute` waterfall archives any output over **2 KiB** and returns a compact placeholder with head/tail previews; `read_archived_output` pages it back | the placeholder still carries a few KiB of preview; very large outputs still cost a little context |
+| oversized tool output → disk | `tools/post-execute` waterfall archives any non-retrieval tool output over **2 KiB** and returns a compact placeholder with head/tail previews; `read_archived_output` pages it back | the placeholder still carries about 1.6 KiB of head/tail preview; very large outputs still cost a little context |
 | `ephemeral` read-back | `open_library` / `get_turn_raw` / `read_archived_output` results are folded to a placeholder **on the next turn** | the full page is visible for one turn, and the model can re-read it |
 
 **Consequence:** the design holds up well for long conversations of ordinary messages
@@ -70,8 +70,9 @@ that ships both primitives.
 ### The two tiers (never inverted)
 
 - **Tier-1 — immutable single-turn summary.** Written once per turn from the model's
-  `<turn_index>` block (fallback: a deterministic extractor; an interrupted turn gets a
-  summary marked `interrupted`). The **first token** of a summary is written by code, not
+  `<turn_index>` block (fallback: a deterministic extractor; an unfinished turn recovered
+  without a `turn/end` gets a fallback summary ending in
+  `(turn was interrupted before it finished)`). The **first token** of a summary is written by code, not
   the model: when this turn read back older turns through `get_turn_raw`, the summary
   starts with `[回读: Turn 3, Turn 12]`. Once frozen into the prefix a Tier-1 summary is
   never edited, reworded, reordered, or annotated with a changing score.
@@ -110,7 +111,7 @@ The plugin deliberately has **no weight decay** and **no background re-sorting**
 
 1. **Write-time anchor.** A new Tier-1 summary begins with the code-authored
    `[回读: Turn X, …]` naming the turns this turn read back.
-2. **Silent disk counter.** An actual read-back of one archived turn (`get_turn_raw`)
+2. **Silent disk counter.** An actual read-back of one turn in the cold ledger (`get_turn_raw`)
    increments only that turn's `recall_count` on disk. Expanding a library is a directory
    lookup and does not bump any single turn's counter. No old summary is rewritten; no
    score is ever printed in the resident prefix.
@@ -138,8 +139,8 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
 0. **Adopt everything still in the context first.** Every turn present in the log but
    never ingested — an interrupted turn that never emitted `turn/end`, or a turn recorded
    before the plugin mounted — is rebuilt and adopted, so the replacement checkpoint
-   cannot silently destroy it. A turn that opened but recorded nothing is skipped; a
-   recovered turn is flagged `partial` and its fallback summary says
+   cannot silently destroy it. An unfinished turn that opened but recorded nothing is skipped; a
+   recovered turn is flagged `partial` and its fallback summary ends with
    `(turn was interrupted before it finished)`.
 1. **Deterministic pack.** Every Tier-1 summary, together with any existing Tier-2 library, is
    merged sideways into **one** library; the library name is ranked by the disk
@@ -151,20 +152,21 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
    library block. A regular freeze batch still never rewrites an earlier checkpoint — only
    a collision folds stale nodes away, so `open_library` never sees a merged-away library id.
 4. **Retry.** On provider overflow the agent is told to retry.
-5. **Ultimate fallback.** If a single unfinished turn alone still exceeds the window, its
-   progress is archived as an `interrupted` summary, the window is cleared, and the turn
-   continues.
+5. **Unfinished turn at overflow.** An unfinished turn still open when the overflow is
+   reported is covered by steps 0–3: it is adopted as `partial`, frozen into a Tier-1
+   summary (its fallback summary carries `(turn was interrupted before it finished)`),
+   and folded into the library before the retry.
 
 ---
 
 ## Install
 
 ```bash
-# from GitHub (the #For-DSH fragment is required: the default branch main is not the dsh build)
+# from GitHub (the #For-DSH fragment is required: the default branch main carries the host-agnostic engine and adapter, not the DSH plugin)
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # from a local checkout (development)
-dsh plugin --profile web add link:D:\dsh-plugin-index-context
+dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
 ```
 
 The package declares `dsh.bundle.patch`, so `dsh plugin add` registers it as a profile
@@ -242,9 +244,10 @@ which this plugin provides.
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
 | `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
 
-Internal constant (deliberately not exposed): DSH compatibility tool-output archive
-threshold **2 KiB**. Changing the config at runtime makes Cordis reload this plugin
-(re-creating the engine and compaction backend) without duplicating tools or prompt sections.
+Internal constant (not exposed in plugin Config): DSH compatibility tool-output archive
+threshold **2 KiB** (the engine option `toolOutputMaxBytes` still accepts overrides). Changing
+the config at runtime makes Cordis reload this plugin (a fresh engine and compaction backend)
+without duplicating tools or prompt sections.
 
 ---
 
@@ -256,8 +259,10 @@ threshold **2 KiB**. Changing the config at runtime makes Cordis reload this plu
 | `get_turn_raw` | `turn_id` (required), `offset?` (continuation line from the previous page) | read the lossless cold-ledger raw record of one turn; bumps its disk `recall_count` |
 | `read_archived_output` | `archive_id` (required), optional `offset` / `limit` / `keyword` | **DSH compatibility layer** — page through an oversized tool output truncated to disk |
 
-The two resident tools keep the minimal v1.0.0 schema: a single required id. Paging is an
-internal safety limit, not a model-facing knob.
+The two resident tools keep the minimal v1.0.0 schema: one required id each.
+`get_turn_raw` also accepts the optional `offset` continuation line; its per-page line
+limit stays an internal safety bound (120 lines, max 300). `read_archived_output` exposes
+`offset` / `limit` / `keyword` (limit capped at 300).
 
 **Transient read-back protocol.** A transient read result is kept in full for the current
 turn's continuous reasoning (cache-friendly, no amnesia); on the next turn its body is
@@ -296,7 +301,9 @@ The snapshot is written with a 50 ms debounce and flushed on unload; on re-mount
 engine restores it lazily, so a restart never re-ingests a turn or loses a recall count.
 Snapshots are compact JSON (no redundant `transcript` or re-derivable `frozenTag`). At most
 `maxSessions` session states stay in memory; the oldest is evicted to disk first, and a
-disposed session (`session/disposed`) is flushed and dropped from memory as well.
+disposed session (`session/disposed`) is flushed and dropped from memory as well. Writes for
+the same session file are serialized and use a unique temp name; `readSessionSnapshot` waits
+for an in-flight write, and plugin unload awaits all queued writes.
 
 ---
 
@@ -318,11 +325,11 @@ smoke import of the built entry on Node 22 and 24.
 | `tests/weights.test.ts` | `get_turn_raw` bumps disk `recall_count` only; `[回读: Turn N]` anchor; `open_library` ranks by recall without bumping counters; `[库内回读权重: …]` pack metadata snapshot |
 | `tests/overflow.test.ts` | no 80 % proactive compaction; collision packs everything into one library (old libraries merge sideways); interrupted/missed turns indexed first; zero loss |
 | `tests/transient.test.ts` | read-back results fold on the next turn; tool outputs over 2 KiB go to disk |
-| `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence, minimal tool schema |
+| `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence (session disposal, serialized writes), minimal tool schema |
 | `tests/engine.test.ts` | ledger immutability, `2n - 1` freeze rhythm, rolling, libraries, options validation |
-| `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping |
+| `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
 | `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback |
-| `tests/tools-and-index.test.ts` | the three tools end-to-end through a real tool registry |
+| `tests/tools-and-index.test.ts` | `<turn_index>` parsing and projection hiding; 2 KiB archive with `read_archived_output` paging; `get_turn_raw` error paths |
 
 ## Design notes
 
@@ -330,8 +337,9 @@ smoke import of the built entry on Node 22 and 24.
   its own and portable to another harness.
 - `src/plugin/` is the Cordis adapter: `name`, `inject`, `Config`, `apply(ctx)`. It
   implements `ctx.compaction` on its own fiber (so unload removes the service), registers
-  the tools and the system prompt section through `ctx.effect`, and intercepts
-  `tools/post-execute`, `agent/pre-step`, `agent/request-error` and `session/event`.
+  the tools and the system prompt section through `ctx.effect`, hides `<turn_index>` blocks
+  with a plugin-owned message projection, and intercepts `tools/post-execute`,
+  `agent/pre-step`, `agent/request-error`, `session/event` and `session/disposed`.
 - Surface folding uses the official shadow-price protocol: `compaction/prune` (with
   `shadowedRange` / `shadowedSeqs` / `shadowedTokenCount`) immediately followed by a
   replacement event carrying `surfaceOp: { op: 'replace', … }` and `sourceEventSeqs`.

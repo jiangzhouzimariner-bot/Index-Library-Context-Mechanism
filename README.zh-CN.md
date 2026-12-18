@@ -24,7 +24,7 @@
 
 | 原语 | 本插件的模拟方式 | 残留差距 |
 | --- | --- | --- |
-| 工具大输出落盘 | 通过 `tools/post-execute` waterfall 拦截：超过 **2 KiB** 的输出写入磁盘，回给模型一个带首尾预览的紧凑占位；`read_archived_output` 负责分页回读 | 占位仍带几 KiB 预览，超大输出仍会占一点上下文 |
+| 工具大输出落盘 | 通过 `tools/post-execute` waterfall 拦截：除检索工具外，超过 **2 KiB** 的输出写入磁盘，回给模型一个带首尾预览的紧凑占位；`read_archived_output` 负责分页回读 | 占位仍带约 1.6 KiB 首尾预览，超大输出仍会占一点上下文 |
 | `ephemeral` 瞬态回读 | `open_library` / `get_turn_raw` / `read_archived_output` 的结果在**下一轮**被折叠成占位 | 完整一页会存活一轮，且模型可以重复读取 |
 
 **结论：** 对于「普通对话 + 正常尺寸工具调用」的长会话，本机制表现良好。但若代理**频繁读取超大文件、
@@ -61,7 +61,8 @@
 ### 两级目录（严禁搞反）
 
 - **一级 Tier-1 —— 不可变单轮摘要。** 每轮由主模型在回复末尾通过 `<turn_index>` 标签自写
-  （缺失时走确定性兜底提取器；中断的轮次生成带 `interrupted` 标记的摘要）。摘要的**第一个 token
+  （缺失时走确定性兜底提取器；溢出时被恢复的未结束轮次，其兜底摘要末尾带
+  `(turn was interrupted before it finished)` 标记）。摘要的**第一个 token
   由代码硬写**，不是模型写的：本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是
   `[回读: Turn 3, Turn 12]`。一旦冻结进常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
 - **二级 Tier-2 —— 库（无上级目录）。** 一个带库名的 Tier-1 区间编组：所有成员摘要原文无损保留，
@@ -95,7 +96,7 @@
 插件**刻意不做权重衰减，也不做平时重排**：
 
 1. **写入时硬锚点。** 新的一级摘要以代码硬写的 `[回读: Turn X, …]` 开头，指明本轮回读过哪些历史轮次。
-2. **后台静默计数。** 实际回读某一历史轮次（`get_turn_raw`）时，**只**在其磁盘元数据上累加
+2. **后台静默计数。** 实际回读冷账本中某一轮（`get_turn_raw`）时，**只**在其磁盘元数据上累加
    `recall_count`。展开库只是目录查询，不会抬高任何单轮的计数。绝不回写旧摘要，绝不在常驻前缀里打印权重。
 3. **只在撞线压库时生效。** 压库是零 LLM 的确定性合并：所有一级摘要原文保留，同级合并成
    **一个**二级库；库名按 `recall_count` 排序取最高回读的几条摘要拼接，同时把这些计数作为可忽略的
@@ -117,15 +118,15 @@
 
 0. **先把还在上下文里的内容全部入库。** 日志里存在但引擎从未 ingest 的轮次 —— 从未发出 `turn/end`
    的中断轮次，或插件挂载前就结束的轮次 —— 会先被重建并采纳，保证替换 checkpoint 不会悄悄毁掉它。
-   只打开了 `turn/start` 却没记录内容的空轮次会跳过；被恢复的轮次标记 `partial`，兜底摘要写明
+   只打开了 `turn/start` 却没记录内容的空轮次会跳过；被恢复的轮次标记 `partial`，兜底摘要末尾写明
    `(turn was interrupted before it finished)`。
 1. **确定性压库。** 当前所有散落的一级摘要（若存在旧二级库则**同级合并**）全部合并成**一个**
    二级库；库名按磁盘 `recall_count` 排序生成，摘要原文不再经过 LLM 改写。
 2. **原文转索引。** 撞线时仍在上下文中的全部热窗口轮次冻结为一级摘要，折叠进该库。
 3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 被折叠的轮次节点）被替换为**一个**合并后的 checkpoint，只携带合并后的库区。常规 freeze 批次仍然永不重写旧 checkpoint —— 只有撞线才会把过期节点折叠掉，因此 `open_library` 不会遇到已被合并掉的库 id。
 4. **重试。** 因 provider 溢出触发时，让代理重试。
-5. **终极兜底。** 若清场后单个未结束轮次自身仍超限，把它的进度归档为带 `interrupted` 标记的摘要，
-   腾空窗口后继续推进。
+5. **溢出时的未结束轮次。** 报溢出时仍未结束的开放轮次由第 0–3 步覆盖：以 `partial` 采纳、
+   冻结成一级摘要（其兜底摘要带 `(turn was interrupted before it finished)`），并折叠进库后再重试。
 
 ---
 
@@ -136,7 +137,7 @@
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # 本地检出（开发用）
-dsh plugin --profile web add link:D:\dsh-plugin-index-context
+dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
 ```
 
 包内声明了 `dsh.bundle.patch`，因此 `dsh plugin add` 会自动把它登记为 profile bundle。
@@ -156,7 +157,7 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 > **从 git 安装要多一步。** `github:` 安装会通过包的 `prepare` 脚本从源码构建，而 pnpm 默认阻止
 > 构建脚本。若 `dsh plugin add` 失败，把 pnpm 打印的精确包名加到
 > `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml` 的 `allowBuilds` 下，再重跑命令。若是
-> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。安装到 git 时**必须带 `#For-DSH`**：仓库默认分支是 `main`，面向 dsh 的代码只存在于 `For-DSH` 分支。插件运行时还依赖随 dsh 发布的 `@deepseek-ai/dsh-session-store` 与 `@deepseek-ai/dsh-commands`，二者已声明在 `peerDependencies` 中，由 dsh profile 提供。
+> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。安装到 git 时**必须带 `#For-DSH`**：仓库默认分支 `main` 是通用引擎与适配层，不包含 dsh 插件入口；面向 dsh 的插件代码只存在于 `For-DSH` 分支。插件运行时还依赖随 dsh 发布的 `@deepseek-ai/dsh-session-store` 与 `@deepseek-ai/dsh-commands`，二者已声明在 `peerDependencies` 中，由 dsh profile 提供。
 
 ### 手工接线（不使用 bundle 机制时）
 
@@ -209,8 +210,9 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
 | `maxSessions` | 整数 ≥ 1 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
 
-内部常量（有意不暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**。运行时修改配置会让 Cordis
-重新加载本插件（重新构造引擎与压缩后端），不会重复注册工具或提示段。
+内部常量（不在插件 Config 中暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**（引擎选项
+`toolOutputMaxBytes` 仍可覆盖）。运行时修改配置会让 Cordis 重新加载本插件（重新构造引擎与压缩后端），
+不会重复注册工具或提示段。
 
 ---
 
@@ -222,7 +224,9 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | `get_turn_raw` | `turn_id`（必填）、`offset?`（上一页打印的续读行号） | 读取某一轮的冷账本原始记录；并累加该轮磁盘上的 `recall_count` |
 | `read_archived_output` | `archive_id`（必填），可选 `offset` / `limit` / `keyword` | **DSH 兼容保护层** —— 分页读取已落盘的巨型工具输出 |
 
-两个常驻工具严格对齐 v1.0.0 极简 Schema：只有一个必填 id。分页是内部安全上限，不是模型可调参数。
+两个常驻工具严格对齐 v1.0.0 极简 Schema：各只有一个必填 id。`get_turn_raw` 额外接受可选的
+`offset` 续读行号，其单页行数上限仍是内部安全值（120 行，最大 300）；
+`read_archived_output` 暴露 `offset` / `limit` / `keyword`（`limit` 上限 300）。
 
 **瞬态退场协议。** 瞬态读取结果在本轮连续推理期间完整保留（保缓存、不失忆）；跨轮时通过一次
 `SurfaceOp` 替换把正文剥离为极简占位并维持 `tool_call` 配对，原始内容仍在 append-only 日志中。
@@ -254,7 +258,8 @@ $DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-conte
 快照以 50 ms 去抖写入，并在卸载时 flush；重新挂载时惰性恢复，因此重启既不会重复 ingest 同一轮，
 也不会丢回读计数。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）。内存中最多
 保留 `maxSessions` 个会话状态，超出时淘汰最老的会话并先写盘；会话销毁（`session/disposed`）
-时也会写盘并释放其内存状态。
+时也会写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
+`readSessionSnapshot` 会等待在途写入，插件卸载时会等待所有排队写入完成。
 
 ---
 
@@ -276,19 +281,20 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 | `tests/weights.test.ts` | `get_turn_raw` 只涨磁盘 `recall_count`；`[回读: Turn N]` 锚点；`open_library` 按回读排序且不抬高计数；`[库内回读权重: …]` pack 元数据快照 |
 | `tests/overflow.test.ts` | 无 80% 主动压缩；撞线全部压成一个库（旧库同级合并）；中断/漏采轮次先入库；零丢失 |
 | `tests/transient.test.ts` | 回读结果下一轮折叠；超 2 KiB 工具输出落盘 |
-| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化、极简工具 Schema |
+| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、极简工具 Schema |
 | `tests/engine.test.ts` | 账本不可变、`2n - 1` 冻结节奏、rolling、库、选项校验 |
-| `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义 |
+| `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
 | `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底 |
-| `tests/tools-and-index.test.ts` | 三个工具经真实工具注册表的端到端行为 |
+| `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；2 KiB 归档与 `read_archived_output` 分页；`get_turn_raw` 错误路径 |
 
 ## 设计说明
 
 - `src/core/` 是纯 TypeScript：不 import Cordis，也不 import 任何 dsh 运行时。可独立单测，
   可移植到别的 Harness。
 - `src/plugin/` 是 Cordis 适配层：`name`、`inject`、`Config`、`apply(ctx)`。它在自己的 fiber 上
-  实现 `ctx.compaction`（因此卸载即移除该服务），通过 `ctx.effect` 注册工具与系统提示段，并拦截
-  `tools/post-execute`、`agent/pre-step`、`agent/request-error` 与 `session/event`。
+  实现 `ctx.compaction`（因此卸载即移除该服务），通过 `ctx.effect` 注册工具与系统提示段，用插件自有
+  message projection 隐藏 `<turn_index>`，并拦截 `tools/post-execute`、`agent/pre-step`、
+  `agent/request-error`、`session/event` 与 `session/disposed`。
 - 表面折叠使用官方「影子价格」协议：`compaction/prune`（带 `shadowedRange` / `shadowedSeqs` /
   `shadowedTokenCount`）紧接一个带 `surfaceOp: { op: 'replace', … }` 与 `sourceEventSeqs` 的替换
   事件，因此 `ctx.tokenMeter` 的重放保持精确。
