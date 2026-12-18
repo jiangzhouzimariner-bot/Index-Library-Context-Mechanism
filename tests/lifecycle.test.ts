@@ -271,11 +271,16 @@ describe('plugin lifecycle: session disposal frees in-memory state', () => {
     await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>dispose summary two</turn_index>' })
     expect(compaction.currentEngine.hasSession('dispose-session')).toBe(true)
 
-    // Detaching the live session emits `session/disposed`.
+    // Detaching the live session emits `session/disposed`. The eviction snapshot
+    // is written asynchronously; readSessionSnapshot waits for an in-flight write
+    // of the same file, and poll briefly so the assertion is not timing-sensitive.
     harness.detach()
-    await new Promise(resolve => setTimeout(resolve, 20))
     expect(compaction.currentEngine.hasSession('dispose-session')).toBe(false)
-    const snapshot = await compaction.currentEngine.archive.readSessionSnapshot('dispose-session', 'index-session.json')
+    let snapshot: unknown
+    for (let attempt = 0; attempt < 50 && snapshot === undefined; attempt += 1) {
+      snapshot = await compaction.currentEngine.archive.readSessionSnapshot('dispose-session', 'index-session.json')
+      if (snapshot === undefined) await new Promise(resolve => setTimeout(resolve, 10))
+    }
     expect(snapshot).toBeDefined()
   })
 })

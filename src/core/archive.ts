@@ -60,6 +60,8 @@ export interface ArchiveWriteResult {
 /** Disk-backed, per-session tool-output archive. */
 export class ToolOutputArchive {
   readonly rootDir: string
+  /** Per-file serialization chain for session snapshot writes. */
+  private readonly snapshotWrites = new Map<string, Promise<void>>()
 
   /**
    * @param rootDir - root directory that holds one subdirectory per session.
@@ -197,6 +199,11 @@ export class ToolOutputArchive {
 
   /**
    * Save an arbitrary cold-ledger snapshot payload for one session.
+   *
+   * Writes for the same session+name are serialized through a per-file chain so
+   * a debounced snapshot write and an eviction/unload flush can never race on
+   * the temp file, and each write uses a unique temp name so an interrupted
+   * writer cannot corrupt the next one.
    * @param sessionId - owning session.
    * @param name - safe file name.
    * @param payload - JSON-serializable payload.
@@ -204,10 +211,23 @@ export class ToolOutputArchive {
    */
   async writeSessionSnapshot(sessionId: string, name: string, payload: unknown): Promise<string> {
     if (!SAFE_NAME.test(name)) throw new Error(`archive: unsafe snapshot name "${name}"`)
+    const key = `${sessionId}\u0000${name}`
+    const previous = this.snapshotWrites.get(key) ?? Promise.resolve()
+    const write = previous.catch(() => undefined).then(() => this.writeSessionSnapshotNow(sessionId, name, payload))
+    const tail = write.then(() => undefined, () => undefined)
+    this.snapshotWrites.set(key, tail)
+    try {
+      return await write
+    } finally {
+      if (this.snapshotWrites.get(key) === tail) this.snapshotWrites.delete(key)
+    }
+  }
+
+  private async writeSessionSnapshotNow(sessionId: string, name: string, payload: unknown): Promise<string> {
     const dir = this.sessionDir(sessionId)
     await mkdir(dir, { recursive: true })
     const path = join(dir, name)
-    const tmp = join(dir, `.${name}.tmp`)
+    const tmp = join(dir, `.${name}.${randomBytes(4).toString('hex')}.tmp`)
     // Compact JSON: snapshots are read back by code, never by humans, so the
     // pretty-print indentation only wastes disk space and write time.
     await writeFile(tmp, JSON.stringify(payload), 'utf8')
@@ -217,12 +237,18 @@ export class ToolOutputArchive {
 
   /**
    * Read a cold-ledger snapshot payload.
+   *
+   * If a write for the same session+name is still in flight (a debounced
+   * persist, an eviction flush, or an unload flush), wait for it first so a
+   * read after eviction/restore never observes the stale or missing file.
    * @param sessionId - owning session.
    * @param name - safe file name.
    * @returns parsed payload, or undefined when absent.
    */
   async readSessionSnapshot(sessionId: string, name: string): Promise<unknown | undefined> {
     if (!SAFE_NAME.test(name)) return undefined
+    const pending = this.snapshotWrites.get(`${sessionId}\u0000${name}`)
+    if (pending !== undefined) await pending
     try {
       const raw = await readFile(join(this.sessionDir(sessionId), name), 'utf8')
       return JSON.parse(raw) as unknown

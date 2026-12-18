@@ -281,6 +281,25 @@ describe('archive helpers', () => {
     }
   })
 
+  it('concurrent snapshot writes never race on the temp file or leave a stale value', async () => {
+    const dir = makeTempDir()
+    try {
+      const archive = new ToolOutputArchive(dir)
+      // Fire several writes without awaiting between them; the last payload
+      // must win and a read started right away must wait for the write chain.
+      const writes = [
+        archive.writeSessionSnapshot('s1', 'snap.json', { v: 1 }),
+        archive.writeSessionSnapshot('s1', 'snap.json', { v: 2 }),
+        archive.writeSessionSnapshot('s1', 'snap.json', { v: 3 }),
+      ]
+      const read = archive.readSessionSnapshot('s1', 'snap.json')
+      await Promise.all(writes)
+      expect(await read).toEqual({ v: 3 })
+    } finally {
+      cleanupTempDir(dir)
+    }
+  })
+
   it('readMeta rejects metadata whose stored payload path escapes the session archive', async () => {
     const dir = makeTempDir()
     try {

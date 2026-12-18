@@ -113,12 +113,22 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       // Logging must never break the plugin.
     }
   }
+  // Snapshot writes can be started from three places (debounced persist, eviction,
+  // unload flush). Track every in-flight write so unload can await them before the
+  // plugin (and its archive) goes away.
+  const snapshotWrites = new Set<Promise<void>>()
+  const trackSnapshotWrite = (sessionId: string, write: Promise<unknown>): Promise<void> => {
+    const tracked = write.then(() => undefined, (error: unknown) => {
+      warn(`index-context: failed to write session snapshot for ${sessionId}: ${String(error)}`)
+    })
+    snapshotWrites.add(tracked)
+    void tracked.finally(() => { snapshotWrites.delete(tracked) })
+    return tracked
+  }
   // An evicted session hands its compact snapshot here so memory stays bounded
   // while the session can still be restored from disk on its next event.
   const engine = new IndexContextEngine(options, archive, snapshot => {
-    void archive.writeSessionSnapshot(snapshot.sessionId, SNAPSHOT_NAME, snapshot).catch((error: unknown) => {
-      warn(`index-context: failed to persist evicted session snapshot: ${String(error)}`)
-    })
+    void trackSnapshotWrite(snapshot.sessionId, archive.writeSessionSnapshot(snapshot.sessionId, SNAPSHOT_NAME, snapshot))
   })
 
   // `CompactionEngine` extends Cordis `Service`, so construction provides
@@ -164,19 +174,17 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     return tracker
   }
 
-  const writeSnapshotNow = (sessionId: string): void => {
+  const writeSnapshotNow = (sessionId: string): Promise<void> => {
     const snapshot = engine.snapshotSession(sessionId)
-    if (snapshot === undefined) return
-    void archive.writeSessionSnapshot(sessionId, SNAPSHOT_NAME, snapshot).catch((error: unknown) => {
-      warn(`index-context: failed to write session snapshot for ${sessionId}: ${String(error)}`)
-    })
+    if (snapshot === undefined) return Promise.resolve()
+    return trackSnapshotWrite(sessionId, archive.writeSessionSnapshot(sessionId, SNAPSHOT_NAME, snapshot))
   }
 
   const persistSnapshot = (sessionId: string): void => {
     if (persistTimers.has(sessionId)) return
     const timer = setTimeout(() => {
       persistTimers.delete(sessionId)
-      writeSnapshotNow(sessionId)
+      void writeSnapshotNow(sessionId)
     }, 50)
     if (typeof timer === 'object' && timer !== null && 'unref' in timer) timer.unref()
     persistTimers.set(sessionId, timer)
@@ -456,10 +464,13 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
 
   // ─────────────────────── Unload cleanup ───────────────────────
 
-  ctx.effect(() => () => {
+  ctx.effect(() => async () => {
     for (const timer of persistTimers.values()) clearTimeout(timer)
     persistTimers.clear()
-    for (const sessionId of engine.sessionIds()) writeSnapshotNow(sessionId)
+    for (const sessionId of engine.sessionIds()) void writeSnapshotNow(sessionId)
+    // Await every queued/flushed snapshot write so a reload or test teardown
+    // never observes a half-written session file.
+    await Promise.all([...snapshotWrites])
     trackers.clear()
     stateReady.clear()
     gates.clear()
