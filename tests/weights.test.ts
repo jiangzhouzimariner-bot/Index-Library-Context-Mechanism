@@ -188,7 +188,8 @@ describe('mechanical recall: tool outputs feed the cold ledger too', () => {
     await simulateTurn(ctx, agent, 2, { reply: 'next <turn_index>turn 2</turn_index>' })
     const raw = compaction.currentEngine.getTurnRaw('raw-tool-session', 1, { offset: 1, limit: 500 })
     expect(raw?.text).toContain('row 80:')
-    expect(derivedText(harness.session)).toContain('turn 2')
+    expect(derivedText(harness.session)).toContain('next')
+    expect(derivedText(harness.session)).not.toContain('<turn_index>')
   })
 })
 

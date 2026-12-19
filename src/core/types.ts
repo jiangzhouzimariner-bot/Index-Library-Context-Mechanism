@@ -99,7 +99,7 @@ const liveOptionViews = new WeakSet<object>()
 
 /**
  * Build a live options view whose properties resolve the supplied configuration
- * on every read. Used by the plugin adapter so volatile config edits take effect
+ * on every read. Used by hosts with mutable settings so config edits take effect
  * without remounting the engine.
  * @param resolve - reads the current partial configuration.
  * @returns a resolved-options-shaped view accepted by {@link IndexContextEngine}.
@@ -199,11 +199,11 @@ export interface LibraryRecord {
   readonly libraryId: string
   /**
    * High-density library index text; this is what the resident `<library_index>`
-   * line shows. Either the model-written library summary (packs performed by
-   * the plugin) or the deterministic highest-recall digest (fallback).
+   * line shows. Either a model-written library summary supplied by the host or
+   * the deterministic highest-recall digest (fallback).
    */
   readonly name: string
-  /** Where {@link name} came from: the model, or the deterministic fallback digest. */
+  /** Where {@link name} came from: the host's model, or the deterministic fallback digest. */
   readonly source?: 'model' | 'fallback'
   /** First covered turn id. */
   readonly from: number

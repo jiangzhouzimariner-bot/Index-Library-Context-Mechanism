@@ -63,7 +63,7 @@ function messageOf(event: SessionEvent | undefined): Message | undefined {
 }
 
 /** Return new content with `<turn_index>` blocks removed from text blocks, or undefined when unchanged. */
-export function stripMessageContent(content: readonly ContentBlock[]): ContentBlock[] | undefined {
+function stripMessageContent(content: readonly ContentBlock[]): ContentBlock[] | undefined {
   let changed = false
   const next: ContentBlock[] = []
   for (const block of content) {
@@ -91,12 +91,16 @@ export function messageHasTurnIndex(message: Pick<Message, 'content'>): boolean 
   return false
 }
 
+let sharedStripTurnIndexProjection: SessionMessageProjection | undefined
+
 /**
  * Build the pure message-projection definition for `plugin:index-context/strip`.
  * It preserves every message identity and only replaces text content copies.
+ * The stateless definition is shared across plugin reloads so live sessions
+ * whose cached surface already referenced it remain valid.
  */
 export function createStripTurnIndexProjection(): SessionMessageProjection {
-  return {
+  sharedStripTurnIndexProjection ??= {
     // The record type is an ignorable plugin record; the runtime matches by string.
     type: STRIP_RECORD_TYPE as unknown as SessionMessageProjection['type'],
     project(event, context) {
@@ -119,4 +123,5 @@ export function createStripTurnIndexProjection(): SessionMessageProjection {
       return updates
     },
   }
+  return sharedStripTurnIndexProjection
 }

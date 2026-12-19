@@ -353,3 +353,68 @@ describe('library pack with a model-written index', () => {
     expect(library?.name).toBe('turn 1 summary / turn 2 summary')
   })
 })
+
+describe('IndexContextCompactionEngine: model-library reuse and summary route logging', () => {
+  it('reuses a model-written library index on repeated /compact without calling the model again', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 80 }, 'library-summary-repack')
+    const { ctx, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+    let calls = 0
+    const fake = await mountFakeLlm(harness, () => {
+      calls += 1
+      return calls === 1 ? textStream('Model written library index for one and two') : failingStream()
+    })
+    await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>summary one</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>summary two</turn_index>' })
+    expect(await compaction.compactNow(agent as never, new AbortController().signal)).not.toBeNull()
+    const first = compaction.currentEngine.libraries('library-summary-repack')[0]
+    expect(first).toMatchObject({ source: 'model', name: 'Model written library index for one and two' })
+    expect(fake.calls).toHaveLength(1)
+    const snapshotBefore = JSON.stringify(compaction.currentEngine.snapshotSession('library-summary-repack'))
+
+    expect(await compaction.compactNow(agent as never, new AbortController().signal)).toBeNull()
+    expect(fake.calls).toHaveLength(1)
+    const again = compaction.currentEngine.libraries('library-summary-repack')[0]
+    expect(again?.name).toBe(first?.name)
+    expect(again?.source).toBe('model')
+    expect(again?.packedAt).toBe(first?.packedAt)
+    expect(JSON.stringify(compaction.currentEngine.snapshotSession('library-summary-repack'))).toBe(snapshotBefore)
+  })
+
+  it('logs the override route that actually wrote the library index in compaction/summary', async () => {
+    const harness = await boot({
+      mode: 'freeze',
+      hotWindowTurns: 10,
+      indexMaxChars: 120,
+      librarySummaryProvider: 'override-provider',
+      librarySummaryModel: 'override-model',
+    }, 'library-summary-route')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+    await mountFakeLlm(harness, () => textStream('Override written index'))
+    await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>summary one</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>summary two</turn_index>' })
+    await compaction.compactNow(agent as never, new AbortController().signal)
+    const summaryEvent = session.snapshotEvents().find(event => event.type === 'compaction/summary')
+    expect(summaryEvent?.type).toBe('compaction/summary')
+    if (summaryEvent?.type === 'compaction/summary') {
+      expect(summaryEvent.data.provider).toBe('override-provider')
+      expect(summaryEvent.data.model).toBe('override-model')
+    }
+  })
+
+  it('logs deterministic defaults in compaction/summary when no model wrote the index', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 }, 'library-summary-detect')
+    const { ctx, session, agent } = harness
+    const compaction = ctx.compaction as IndexContextCompactionEngine
+    await simulateTurn(ctx, agent, 1, { reply: 'one <turn_index>summary one</turn_index>' })
+    await simulateTurn(ctx, agent, 2, { reply: 'two <turn_index>summary two</turn_index>' })
+    await compaction.compactNow(agent as never, new AbortController().signal)
+    const summaryEvent = session.snapshotEvents().find(event => event.type === 'compaction/summary')
+    expect(summaryEvent?.type).toBe('compaction/summary')
+    if (summaryEvent?.type === 'compaction/summary') {
+      expect(summaryEvent.data.provider).toBe('index-context')
+      expect(summaryEvent.data.model).toBe('deterministic-index-context')
+    }
+  })
+})

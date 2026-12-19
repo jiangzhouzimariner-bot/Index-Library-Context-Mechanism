@@ -10,8 +10,8 @@
  *   A library has no parent; libraries only merge sideways.
  * - **Active hot window**: the most recent turns, kept verbatim.
  * - **Disk recall metadata**: a per-turn `recall_count` that never appears in the
- *   resident prefix; it only ranks tool output and feeds the fallback library
- *   digest, and is snapshotted as ignorable metadata when a library is packed.
+ *   resident prefix; it only ranks tool output and feeds the deterministic library
+ *   name, and is snapshotted as ignorable metadata when a library is packed.
  *
  * Two rules keep the KV-cache prefix intact:
  * 1. the resident text for a given archive state is a pure function of the frozen
@@ -22,6 +22,8 @@
  *
  * @module dsh-plugin-index-context/core/engine
  */
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { ToolOutputArchive } from './archive.js'
 import {
   extractKeywords,
@@ -29,17 +31,13 @@ import {
   generateTurnSummary,
   hardTruncateChars,
   normalizeSummaryText,
-  RECALL_ANCHOR_OPEN,
   renderTurnSummaryTag,
   sanitizeSummaryBody,
+  truncateSummaryKeepingFixedParts,
   uniqueToolNames,
 } from './summarizer.js'
 import { paginateLines, renderRawTurnText } from './turn.js'
 import {
-  DEFAULT_HOT_WINDOW_TURNS,
-  DEFAULT_INDEX_MAX_CHARS,
-  DEFAULT_MAX_SESSIONS,
-  DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   hotWindowCapacity,
   isLiveIndexContextOptions,
   resolveIndexContextOptions,
@@ -60,7 +58,9 @@ import type {
   TurnSummary,
 } from './types.js'
 import {
+  buildPreview,
   condenseSummaryText,
+  escapeCheckpointMarker,
   renderArchivePageText,
   renderArchivePlaceholder,
   renderCheckpointText,
@@ -85,12 +85,10 @@ export interface SerializedIndexSession {
   readonly summaries: readonly SerializedFrozenSummary[]
   readonly libraries: readonly LibraryRecord[]
   readonly recall: readonly { readonly turnId: number; readonly count: number }[]
-  readonly nextTurnId: number
-  /** Pending (not yet frozen) Tier-1 summaries, so a model-written backfill survives a reload. */
   readonly pending?: readonly SerializedPendingSummary[]
 }
 
-/** Compact persisted form of a pending Tier-1 summary. */
+/** Compact persisted form of a pending (not yet frozen) model-backfilled summary. */
 export interface SerializedPendingSummary {
   readonly turnId: number
   readonly text: string
@@ -115,44 +113,19 @@ export interface FrozenSummaryRecord {
 /** Per-session engine state. */
 interface SessionState {
   readonly sessionId: string
-  readonly turns: Map<number, RawTurnRecord>
-  /** Turn ids in the active hot window, ascending. */
-  readonly hot: number[]
-  /** Frozen Tier-1 summaries keyed by turnId, ascending when read. */
-  readonly summaries: Map<number, FrozenSummaryRecord>
-  /** Pending Tier-1 summaries generated at ingest but not yet frozen. */
-  readonly pending: Map<number, { readonly text: string; readonly source: 'model' | 'fallback' }>
-  /** Tier-2 libraries, ascending by `from`. */
-  readonly libraries: LibraryRecord[]
-  /** Turns folded into a library: their Tier-1 tag left the prefix. */
-  readonly folded: Set<number>
-  /** Disk-side mechanical recall counters. Never rendered into the prefix. */
-  readonly recall: Map<number, number>
-  readonly archiveRecords: Map<string, ArchivedToolRecord>
-  /** Turn id -> highest turn number during which a transient read was observed. */
-  readonly transientReads: Array<{ readonly turnId: number; readonly ordinal: number; readonly toolName: string }>
-  nextTurnId: number
-}
-
-interface MutableSessionState extends SessionState {
   turns: Map<number, RawTurnRecord>
+  /** Turn ids in the active hot window, ascending. */
   hot: number[]
+  /** Frozen Tier-1 summaries keyed by turnId, ascending when read. */
   summaries: Map<number, FrozenSummaryRecord>
+  /** Pending Tier-1 summaries generated at ingest but not yet frozen. */
   pending: Map<number, { readonly text: string; readonly source: 'model' | 'fallback' }>
+  /** Tier-2 libraries, ascending by `from`. */
   libraries: LibraryRecord[]
+  /** Turns folded into a library: their Tier-1 tag left the prefix. */
   folded: Set<number>
+  /** Disk-side mechanical recall counters. Never rendered into the prefix. */
   recall: Map<number, number>
-  archiveRecords: Map<string, ArchivedToolRecord>
-  transientReads: Array<{ readonly turnId: number; readonly ordinal: number; readonly toolName: string }>
-  nextTurnId: number
-}
-
-/** One transient read observation recorded by the adapter. */
-export interface TransientReadObservation {
-  readonly turnId: number
-  /** Monotonic ordinal supplied by the adapter for folding identity. */
-  readonly ordinal?: number
-  readonly toolName: string
 }
 
 /** Outcome of one archive operation. */
@@ -175,14 +148,11 @@ export interface PackLibraryOptions {
    * Turn ids whose Tier-1 summaries stay resident in the checkpoint instead of
    * being folded into the packed library. The overflow path passes the
    * interrupted open turn here so earlier turns go into the library while the
-   * interrupted turn's summary remains visible after the retry.
+   * interrupted turn's summary remains visible after the retry. The ids must
+   * form a contiguous trailing suffix of the frozen turns.
    */
   readonly keepResidentTurnIds?: readonly number[]
-  /**
-   * Model-written Tier-2 library index text. Normalized, sanitized and bounded
-   * to `indexMaxChars` before it enters the record. When omitted or empty, the
-   * deterministic highest-recall digest is used instead.
-   */
+  /** Optional host-written Tier-2 library index text; bounded and sanitized by the engine. */
   readonly libraryName?: string
 }
 
@@ -210,13 +180,12 @@ export type SessionEvictionListener = (snapshot: SerializedIndexSession) => void
 export class IndexContextEngine {
   readonly options: ResolvedIndexContextOptions
   readonly archive: ToolOutputArchive
-  private readonly sessions = new Map<string, MutableSessionState>()
+  private readonly sessions = new Map<string, SessionState>()
   private readonly onEvict?: SessionEvictionListener
-  private transientOrdinal = 0
 
   /**
    * @param options - partial engine options; unspecified values take their defaults.
-   * @param archive - tool-output archive; a default one rooted under the dsh home is used when omitted.
+   * @param archive - tool-output archive; a default one rooted under the data home is used when omitted.
    * @param onEvict - optional listener that receives the snapshot of a session evicted by `maxSessions`.
    */
   constructor(options: IndexContextOptions = {}, archive?: ToolOutputArchive, onEvict?: SessionEvictionListener) {
@@ -226,7 +195,7 @@ export class IndexContextEngine {
   }
 
   /** Create or return one session's state, evicting the oldest session when the cap is reached. */
-  private state(sessionId: string): MutableSessionState {
+  private state(sessionId: string): SessionState {
     let state = this.sessions.get(sessionId)
     if (state === undefined) {
       this.evictForNewSession(sessionId)
@@ -239,9 +208,6 @@ export class IndexContextEngine {
         libraries: [],
         folded: new Set(),
         recall: new Map(),
-        archiveRecords: new Map(),
-        transientReads: [],
-        nextTurnId: 1,
       }
       this.sessions.set(sessionId, state)
     }
@@ -291,6 +257,11 @@ export class IndexContextEngine {
     return [...this.sessions.keys()]
   }
 
+  /** Drop all in-memory session states without invoking the eviction listener. */
+  clearSessions(): void {
+    this.sessions.clear()
+  }
+
   /**
    * Ingest one completed raw turn into the cold ledger and apply the window policy.
    * @param sessionId - owning session.
@@ -302,8 +273,26 @@ export class IndexContextEngine {
       throw new Error(`index-context: turnId (${String(turn.turnId)}) must be a positive integer`)
     }
     const state = this.state(sessionId)
-    if (state.turns.has(turn.turnId)) {
-      throw new Error(`index-context: turn ${turn.turnId} is already in the cold ledger; raw turns are immutable`)
+    const existing = state.turns.get(turn.turnId)
+    if (existing !== undefined) {
+      // A partial record was adopted before an interrupted turn finished. When
+      // the completed record finally arrives, replace the raw record (keeping
+      // both recall anchors) and refresh its pending summary if it is not frozen.
+      if (existing.partial !== true || turn.partial === true) {
+        throw new Error(`index-context: turn ${turn.turnId} is already in the cold ledger; raw turns are immutable`)
+      }
+      const recalled = [...new Set([...(existing.recalledTurnIds ?? []), ...(turn.recalledTurnIds ?? [])])]
+        .sort((a, b) => a - b)
+      const completed: RawTurnRecord = Object.freeze({
+        ...turn,
+        ...recalled.length === 0 ? {} : { recalledTurnIds: Object.freeze(recalled) },
+      })
+      state.turns.set(turn.turnId, completed)
+      if (!state.summaries.has(turn.turnId)) {
+        const summary = generateTurnSummary(completed, this.options.indexMaxChars)
+        state.pending.set(turn.turnId, { text: summary.text, source: summary.source })
+      }
+      return { turnIds: [], reason: 'none' }
     }
     this.recordTurn(state, turn)
     const toArchive = this.selectAutoArchive(state)
@@ -314,15 +303,13 @@ export class IndexContextEngine {
   }
 
   /** Store one raw turn and generate its pending Tier-1 summary. */
-  private recordTurn(state: MutableSessionState, turn: RawTurnRecord): void {
+  private recordTurn(state: SessionState, turn: RawTurnRecord): void {
     state.turns.set(turn.turnId, turn)
     state.hot.push(turn.turnId)
     state.hot.sort((a, b) => a - b)
-    state.nextTurnId = Math.max(state.nextTurnId, turn.turnId + 1)
     // The summary is generated once, at ingest, from the model's <turn_index>
     // (or the deterministic fallback), so freezing it later never re-reads
-    // mutable state and never changes a byte. A pending fallback may be
-    // replaced by a model-written backfill before the turn freezes.
+    // mutable state and never changes a byte.
     const summary = generateTurnSummary(turn, this.options.indexMaxChars)
     state.pending.set(turn.turnId, { text: summary.text, source: summary.source })
   }
@@ -351,6 +338,11 @@ export class IndexContextEngine {
       adopted.push(turn.turnId)
     }
     return adopted
+  }
+
+  /** Whether the ledger holds only a partial (interrupted) record for one turn. */
+  isPartialTurn(sessionId: string, turnId: number): boolean {
+    return this.sessions.get(sessionId)?.turns.get(turnId)?.partial === true
   }
 
   /**
@@ -394,18 +386,21 @@ export class IndexContextEngine {
    * `rolling` archives the oldest turn every turn, so the window stays flat and
    * the prefix changes on every turn — cache hits drop accordingly.
    */
-  private selectAutoArchive(state: MutableSessionState): number[] {
+  private selectAutoArchive(state: SessionState): number[] {
     const n = this.options.hotWindowTurns
     if (this.options.mode === 'rolling') {
       if (state.hot.length <= n) return []
       return state.hot.slice(0, state.hot.length - n)
     }
     if (state.hot.length < hotWindowCapacity(this.options)) return []
-    return state.hot.slice(0, Math.min(n, state.hot.length))
+    // Normally `hot.length === 2n` here, leaving the newest `n`. If config or a
+    // restored snapshot put the window above capacity, drain every excess turn
+    // in one batch rather than dirtying the prefix on several consecutive turns.
+    return state.hot.slice(0, state.hot.length - n)
   }
 
   /** Move turns from the hot window into frozen Tier-1 summaries. */
-  private archiveHot(state: MutableSessionState, turnIds: readonly number[], reason: ArchiveReason): ArchiveOutcome {
+  private archiveHot(state: SessionState, turnIds: readonly number[], reason: ArchiveReason): ArchiveOutcome {
     const archived: number[] = []
     for (const turnId of [...turnIds].sort((a, b) => a - b)) {
       const hotIndex = state.hot.indexOf(turnId)
@@ -418,11 +413,9 @@ export class IndexContextEngine {
       const turn = state.turns.get(turnId)
       if (turn === undefined) continue
       const pending = state.pending.get(turnId) ?? generateTurnSummary(turn, this.options.indexMaxChars)
-      // The summary generator already bounds the text to `indexMaxChars`,
-      // keeping the code-authored read-back anchor and the interrupted marker
-      // whole inside that budget. Do not re-truncate here: a second cut would
-      // be allowed to slice the anchor off in the middle of a full summary.
-      const text = pending.text
+      // Re-bound under the current budget (live config can shrink indexMaxChars
+      // after ingest) while keeping the code-authored fixed parts whole.
+      const text = truncateSummaryKeepingFixedParts(pending.text, this.options.indexMaxChars)
       const tools = uniqueToolNames(turn)
       const keywords = extractKeywords(`${text} ${turn.userText} ${tools.join(' ')}`)
       const record: FrozenSummaryRecord = Object.freeze({
@@ -533,7 +526,7 @@ export class IndexContextEngine {
   }
 
   /** List every library with its turn range and density name. */
-  private renderLibraryList(state: MutableSessionState): string {
+  private renderLibraryList(state: SessionState): string {
     if (state.libraries.length === 0) {
       return 'No library has been packed yet. Tier-1 turn summaries are still resident; call get_turn_raw with a turn id to read one verbatim.'
     }
@@ -556,11 +549,8 @@ export class IndexContextEngine {
    * merge into the library while that turn's Tier-1 summary stays resident in
    * the checkpoint so the model can continue after the retry.
    *
-   * `libraryName` carries the model-written Tier-2 index line when the caller
-   * obtained one; otherwise the deterministic highest-recall digest is used.
-   *
    * @param sessionId - owning session.
-   * @param options - optional resident-turn exception and model library index.
+   * @param options - optional resident-turn exception.
    * @returns the packed library, the frozen turns, the resident turns, and the remaining hot turns.
    */
   packLibrary(sessionId: string, options: PackLibraryOptions = {}): PackOutcome {
@@ -580,9 +570,21 @@ export class IndexContextEngine {
         weights,
       }
     }
-    const resident = new Set(
-      (options.keepResidentTurnIds ?? []).filter(turnId => state.summaries.has(turnId)),
-    )
+    // The resident exception must be a contiguous trailing suffix of the frozen
+    // turns (the interrupted open turn); anything else would produce a library
+    // whose range label covers a turn it does not contain.
+    const frozenIds = all.map(record => record.turnId)
+    const requested = [...new Set(options.keepResidentTurnIds ?? [])]
+    let residentCount = 0
+    for (const turnId of requested) {
+      const index = frozenIds.indexOf(turnId)
+      if (index === -1) continue
+      if (index < frozenIds.length - requested.length) {
+        throw new Error(`index-context: keepResidentTurnIds must be a trailing suffix of the frozen turns (got ${turnId})`)
+      }
+      residentCount += 1
+    }
+    const resident = new Set(frozenIds.slice(frozenIds.length - residentCount))
     const residentTurnIds = [...resident].sort((a, b) => a - b)
     const libraryRecords = all.filter(record => !resident.has(record.turnId))
     // Rebuild the fold set from the new library membership so a resident turn
@@ -600,16 +602,29 @@ export class IndexContextEngine {
     }
     const turnIds = libraryRecords.map(record => record.turnId)
     const recallCount = turnIds.reduce((sum, turnId) => sum + (state.recall.get(turnId) ?? 0), 0)
+    const previous = state.libraries.length === 1 ? state.libraries[0] : undefined
+    const unchanged = previous !== undefined
+      && previous.turnIds.length === turnIds.length
+      && previous.turnIds.every((turnId, index) => turnId === turnIds[index])
+      && residentTurnIds.length === (all.length - previous.turnIds.length)
     const providedName = options.libraryName === undefined ? '' : this.boundedLibraryName(options.libraryName)
+    // A repeated pack over the same membership keeps the existing library index
+    // (including a model-written one) byte-for-byte instead of rewriting it.
+    const name = providedName.length > 0
+      ? providedName
+      : unchanged ? previous.name : this.libraryName(state, libraryRecords)
+    const source = providedName.length > 0
+      ? 'model' as const
+      : unchanged ? previous.source : 'fallback' as const
     const library: LibraryRecord = Object.freeze({
       libraryId: libraryIdOf(turnIds),
-      name: providedName.length > 0 ? providedName : this.libraryName(state, libraryRecords),
-      source: providedName.length > 0 ? 'model' : 'fallback',
+      name,
+      source,
       from: turnIds[0] as number,
       to: turnIds[turnIds.length - 1] as number,
       turnIds: Object.freeze(turnIds),
       recallCount,
-      packedAt: Date.now(),
+      packedAt: unchanged ? previous.packedAt : Date.now(),
     })
     // Libraries merge sideways: a pack replaces the library block wholesale and
     // folds every non-resident Tier-1 tag into the new library. There is no parent directory.
@@ -624,22 +639,14 @@ export class IndexContextEngine {
     }
   }
 
-  /** Bound a caller-supplied library index line to one sanitized, single-line entry. */
-  private boundedLibraryName(name: string): string {
-    const clean = normalizeSummaryText(name)
-    if (clean.length === 0) return ''
-    return hardTruncateChars(sanitizeSummaryBody(clean), this.options.indexMaxChars)
-  }
-
   /**
-   * Deterministic fallback library digest: the highest-recall summaries, condensed.
+   * High-density library name: the highest-recall summaries, condensed.
    *
    * Ranking is by disk recall count first (the same mechanical signal the
    * pack prompt carries), then by summary length, then by turn id — so the
-   * fallback library digest always points at what the agent actually re-read.
-   * Used when no model-written library index is supplied.
+   * library name always points at what the agent actually re-read.
    */
-  private libraryName(state: MutableSessionState, records: readonly FrozenSummaryRecord[]): string {
+  private libraryName(state: SessionState, records: readonly FrozenSummaryRecord[]): string {
     const recallOf = (record: FrozenSummaryRecord): number => state.recall.get(record.turnId) ?? 0
     const ranked = [...records]
       .sort((a, b) => recallOf(b) - recallOf(a) || b.chars - a.chars || a.turnId - b.turnId)
@@ -649,13 +656,20 @@ export class IndexContextEngine {
     return hardTruncateChars(digest, this.options.indexMaxChars)
   }
 
+  /** Normalize, sanitize, and bound a host-written library index text. */
+  private boundedLibraryName(name: string): string {
+    const clean = normalizeSummaryText(name)
+    if (clean.length === 0) return ''
+    return hardTruncateChars(sanitizeSummaryBody(clean), this.options.indexMaxChars)
+  }
+
   /**
    * Render the recall-weight snapshot recorded when a library is packed.
    *
-   * Tier-1 summaries are kept verbatim; the fallback library digest is ranked
-   * by these recall counts and the model-written library summary is given the
-   * same counters as a ranking hint. This weight line is stored as ignorable
-   * pack metadata (never part of the resident prefix and never sent to a model).
+   * The pack is a deterministic, zero-LLM merge: Tier-1 summaries are kept
+   * verbatim and the library name is ranked by recall counts. This weight line
+   * is stored as ignorable pack metadata (never part of the resident prefix and
+   * never sent to a model).
    * @param sessionId - owning session.
    * @returns the weight line, or an empty string when nothing was recalled.
    */
@@ -688,24 +702,46 @@ export class IndexContextEngine {
     if (bytes <= this.options.toolOutputMaxBytes) {
       return { archived: false, content: input.text }
     }
+    // The placeholder must be smaller than the original output; otherwise
+    // archiving would grow the context. Measure the fixed template first with
+    // an archive id of the real length, then allocate previews only from the
+    // remaining budget (never above the configured threshold when it fits).
+    const lines = input.text.length === 0 ? 0 : input.text.split('\n').length
+    const toolName = input.toolName.length > 64 ? `${input.toolName.slice(0, 63)}…` : input.toolName
+    const placeholder = (archiveId: string, head: string, tail: string): string => renderArchivePlaceholder({
+      archiveId,
+      toolName,
+      bytes,
+      lines,
+      head,
+      tail,
+    })
+    const templateBytes = Buffer.byteLength(placeholder('arc_000000000000_000000', '', ''), 'utf8')
+    if (templateBytes >= bytes) {
+      return { archived: false, content: input.text }
+    }
     const { archiveId, record } = await this.archive.archive({
       sessionId,
       toolName: input.toolName,
       callId: input.callId,
       text: input.text,
     })
-    this.state(sessionId).archiveRecords.set(archiveId, record)
-    const headBytes = Math.max(32, Math.floor(this.options.toolOutputMaxBytes * 0.35))
-    const tailBytes = Math.max(32, Math.floor(this.options.toolOutputMaxBytes * 0.25))
-    const preview = buildPreviewLocal(input.text, headBytes, tailBytes)
-    const content = renderArchivePlaceholder({
-      archiveId,
-      toolName: input.toolName,
-      bytes,
-      lines: record.lines,
-      head: preview.head,
-      tail: preview.tail,
-    })
+    const target = Math.max(templateBytes, Math.min(bytes - 1, this.options.toolOutputMaxBytes))
+    const room = Math.max(0, target - templateBytes)
+    let headBytes = Math.floor(room * 0.6)
+    let tailBytes = Math.floor(room * 0.4)
+    const render = (h: number, t: number): string => {
+      const preview = buildPreview(input.text, h, t)
+      return placeholder(archiveId, preview.head, preview.tail)
+    }
+    let content = render(headBytes, tailBytes)
+    let contentBytes = Buffer.byteLength(content, 'utf8')
+    while (contentBytes > target && (headBytes > 0 || tailBytes > 0)) {
+      if (headBytes >= tailBytes) headBytes = Math.floor(headBytes / 2)
+      else tailBytes = Math.floor(tailBytes / 2)
+      content = render(headBytes, tailBytes)
+      contentBytes = Buffer.byteLength(content, 'utf8')
+    }
     return { archived: true, content, archive: record }
   }
 
@@ -717,10 +753,11 @@ export class IndexContextEngine {
    */
   async readArchivedOutput(
     archiveId: string,
-    options: { readonly offset?: number; readonly limit?: number; readonly keyword?: string } = {},
+    options: { readonly offset?: number; readonly limit?: number; readonly keyword?: string; readonly sessionId?: string } = {},
   ): Promise<{ readonly text: string; readonly page: ArchivePage; readonly meta: { toolName: string; bytes: number; lines: number } } | undefined> {
     const meta = await this.archive.readMeta(archiveId)
     if (meta === undefined) return undefined
+    if (options.sessionId !== undefined && meta.sessionId !== options.sessionId) return undefined
     const page = await this.archive.readPage(archiveId, options)
     if (page === undefined) return undefined
     return {
@@ -728,36 +765,6 @@ export class IndexContextEngine {
       meta: { toolName: meta.toolName, bytes: meta.bytes, lines: meta.lines },
       text: renderArchivePageText(page, { toolName: meta.toolName, bytes: meta.bytes, lines: meta.lines }),
     }
-  }
-
-  /**
-   * Record that a transient read tool ran during `turnId`; its historical result
-   * is replaced with a compact placeholder at the next turn boundary.
-   * @param sessionId - owning session.
-   * @param observation - turn id and tool name.
-   */
-  recordTransientRead(sessionId: string, observation: TransientReadObservation): void {
-    const state = this.state(sessionId)
-    this.transientOrdinal += 1
-    state.transientReads.push({
-      turnId: observation.turnId,
-      ordinal: observation.ordinal ?? this.transientOrdinal,
-      toolName: observation.toolName,
-    })
-  }
-
-  /**
-   * Collect transient read observations from turns strictly earlier than `currentTurn`.
-   * @param sessionId - owning session.
-   * @param currentTurn - the turn that is about to start.
-   */
-  transientReadsBefore(
-    sessionId: string,
-    currentTurn: number,
-  ): Array<{ readonly turnId: number; readonly ordinal: number; readonly toolName: string }> {
-    const state = this.sessions.get(sessionId)
-    if (state === undefined) return []
-    return state.transientReads.filter(entry => entry.turnId < currentTurn)
   }
 
   /** Build the placeholder for one folded transient read. */
@@ -800,9 +807,15 @@ export class IndexContextEngine {
    * library-only checkpoint or the library plus that resident Tier-1 tag — the
    * folded tags must not reappear as standalone summaries in the new node.
    * @param sessionId - owning session.
-   * @param turnIds - turns frozen by this batch.
+   * @param turnIds - turns covered by this checkpoint.
+   * @param options.includeLibraries - set false when a region checkpoint does
+   *   not shadow the existing library checkpoint node.
    */
-  renderBatchCheckpoint(sessionId: string, turnIds: readonly number[]): string {
+  renderBatchCheckpoint(
+    sessionId: string,
+    turnIds: readonly number[],
+    options: { readonly includeLibraries?: boolean } = {},
+  ): string {
     const state = this.sessions.get(sessionId)
     if (state === undefined) return renderCheckpointText({ libraries: [], summaries: [] })
     const wanted = new Set(turnIds)
@@ -810,13 +823,13 @@ export class IndexContextEngine {
       .filter(record => wanted.has(record.turnId) && !state.folded.has(record.turnId))
       .sort((a, b) => a.turnId - b.turnId)
     return renderCheckpointText({
-      libraries: state.libraries,
+      libraries: options.includeLibraries === false ? [] : state.libraries,
       summaries: batch.map(record => toView(record)),
     })
   }
 
   /** Tier-1 summaries currently resident in the prefix (not folded into a library). */
-  private residentViews(state: MutableSessionState): ImmutableSummaryView[] {
+  private residentViews(state: SessionState): ImmutableSummaryView[] {
     return [...state.summaries.values()]
       .filter(record => !state.folded.has(record.turnId))
       .sort((a, b) => a.turnId - b.turnId)
@@ -855,21 +868,10 @@ export class IndexContextEngine {
     }
   }
 
-  /** All frozen summaries in ascending turn order. */
-  listSummaries(sessionId: string): TurnSummary[] {
-    const state = this.sessions.get(sessionId)
-    if (state === undefined) return []
-    return [...state.summaries.values()]
-      .sort((a, b) => a.turnId - b.turnId)
-      .map(record => this.toPublic(state, record))
-  }
-
   /**
-   * Pending hot-window turns whose Tier-1 summary is still the deterministic
-   * fallback (the turn ended without a model-authored `<turn_index>`, or was
-   * recovered without `turn/end`).
-   * @param sessionId - owning session.
-   * @returns raw turn records in ascending turn order.
+   * Hot-window turns whose Tier-1 summary is still the deterministic fallback
+   * placeholder (no model-authored `<turn_index>`). A host may ask a model to
+   * backfill these before the window rotation freezes them.
    */
   fallbackPendingTurns(sessionId: string): RawTurnRecord[] {
     const state = this.sessions.get(sessionId)
@@ -884,12 +886,8 @@ export class IndexContextEngine {
   }
 
   /**
-   * Replace a pending fallback Tier-1 summary with a model-written backfill.
-   * Frozen summaries are immutable and reject the update, as do turns whose
-   * summary was already model-authored.
-   * @param sessionId - owning session.
-   * @param turnId - target turn still in the hot window.
-   * @param text - model-written summary text.
+   * Replace one pending fallback summary with model-written text. Frozen
+   * summaries and model-authored pending summaries are never rewritten.
    * @returns true when the pending summary was replaced.
    */
   backfillPendingSummary(sessionId: string, turnId: number, text: string): boolean {
@@ -904,6 +902,15 @@ export class IndexContextEngine {
     if (next.text.length === 0) return false
     state.pending.set(turnId, { text: next.text, source: next.source })
     return true
+  }
+
+  /** All frozen summaries in ascending turn order. */
+  listSummaries(sessionId: string): TurnSummary[] {
+    const state = this.sessions.get(sessionId)
+    if (state === undefined) return []
+    return [...state.summaries.values()]
+      .sort((a, b) => a.turnId - b.turnId)
+      .map(record => this.toPublic(state, record))
   }
 
   /** Current hot-window turn ids, ascending. */
@@ -939,6 +946,13 @@ export class IndexContextEngine {
   snapshotSession(sessionId: string): SerializedIndexSession | undefined {
     const state = this.sessions.get(sessionId)
     if (state === undefined) return undefined
+    // Only model-authored pending summaries carry information that cannot be
+    // regenerated from the persisted raw turns; fallback pending entries are
+    // rebuilt deterministically on restore.
+    const pending = [...state.pending.entries()]
+      .filter(([, summary]) => summary.source === 'model')
+      .sort(([a], [b]) => a - b)
+      .map(([turnId, summary]) => ({ turnId, text: summary.text, source: summary.source }))
     return {
       version: 2,
       sessionId,
@@ -947,18 +961,14 @@ export class IndexContextEngine {
       summaries: [...state.summaries.values()].sort((a, b) => a.turnId - b.turnId).map(compactSummaryForSnapshot),
       libraries: state.libraries.map(library => ({ ...library })),
       recall: [...state.recall.entries()].map(([turnId, count]) => ({ turnId, count })),
-      pending: [...state.pending.entries()].sort(([a], [b]) => a - b).map(([turnId, summary]) => ({
-        turnId,
-        text: summary.text,
-        source: summary.source,
-      })),
-      nextTurnId: state.nextTurnId,
+      ...pending.length === 0 ? {} : { pending },
     }
   }
 
   /**
    * Restore a session snapshot produced by {@link snapshotSession}. Existing
-   * session state is never overwritten.
+   * session state is never overwritten, and a malformed snapshot is rejected
+   * without leaving a partial session behind.
    * @param snapshot - untrusted JSON value.
    * @returns true when a snapshot was restored.
    */
@@ -973,103 +983,112 @@ export class IndexContextEngine {
       libraries?: unknown
       recall?: unknown
       pending?: unknown
-      nextTurnId?: unknown
     }
     if (raw.version !== 2 || typeof raw.sessionId !== 'string' || raw.sessionId.length === 0) return false
     if (!Array.isArray(raw.turns) || !Array.isArray(raw.hot) || !Array.isArray(raw.summaries)) return false
     if (this.sessions.has(raw.sessionId)) return false
-    const state = this.state(raw.sessionId)
-    const rawSummaries = raw.summaries as Array<Partial<SerializedFrozenSummary>>
-    for (const candidate of raw.turns as RawTurnRecord[]) {
-      if (typeof candidate !== 'object' || candidate === null || !Number.isSafeInteger(candidate.turnId) || candidate.turnId <= 0) continue
-      // Compact snapshots omit the redundant `transcript` copy; older snapshots
-      // may still carry it. Either way the record is usable for paging.
-      const turn: RawTurnRecord = Array.isArray(candidate.transcript)
-        ? candidate
-        : { ...candidate, transcript: [] }
-      state.turns.set(turn.turnId, turn)
-      if (!rawSummaries.some(summary => summary?.turnId === turn.turnId)) {
-        const summary = generateTurnSummary(turn, this.options.indexMaxChars)
-        state.pending.set(turn.turnId, { text: summary.text, source: summary.source })
-      }
+    // Validate and normalize every record before touching engine state.
+    const turns = new Map<number, RawTurnRecord>()
+    for (const candidate of raw.turns as unknown[]) {
+      const turn = normalizeSnapshotTurn(candidate)
+      if (turn === undefined) return false
+      turns.set(turn.turnId, turn)
     }
-    state.hot.splice(0, state.hot.length, ...(raw.hot as number[]).filter(id => Number.isSafeInteger(id) && state.turns.has(id)))
-    for (const summary of rawSummaries) {
-      if (typeof summary !== 'object' || summary === null || !Number.isSafeInteger(summary.turnId) || (summary.turnId as number) <= 0) continue
-      if (typeof summary.text !== 'string') continue
-      const text = truncateKeepingAnchor(summary.text, this.options.indexMaxChars)
-      const tools = Array.isArray(summary.tools)
-        ? (summary.tools as unknown[]).filter((item): item is string => typeof item === 'string')
+    const summaryMap = new Map<number, FrozenSummaryRecord>()
+    for (const summary of raw.summaries as unknown[]) {
+      if (typeof summary !== 'object' || summary === null) continue
+      const entry = summary as Partial<SerializedFrozenSummary>
+      if (!Number.isSafeInteger(entry.turnId) || (entry.turnId as number) <= 0) continue
+      if (typeof entry.text !== 'string') continue
+      const turnId = entry.turnId as number
+      const text = truncateSummaryKeepingFixedParts(entry.text, this.options.indexMaxChars)
+      const tools = Array.isArray(entry.tools)
+        ? (entry.tools as unknown[]).filter((item): item is string => typeof item === 'string')
         : []
-      const keywords = Array.isArray(summary.keywords)
-        ? (summary.keywords as unknown[]).filter((item): item is string => typeof item === 'string')
+      const keywords = Array.isArray(entry.keywords)
+        ? (entry.keywords as unknown[]).filter((item): item is string => typeof item === 'string')
         : []
-      const recalledTurnIds = Array.isArray(summary.recalledTurnIds)
-        ? (summary.recalledTurnIds as unknown[]).filter((item): item is number => typeof item === 'number')
+      const recalledTurnIds = Array.isArray(entry.recalledTurnIds)
+        ? (entry.recalledTurnIds as unknown[]).filter((item): item is number => typeof item === 'number' && Number.isSafeInteger(item) && item > 0)
         : []
-      const turnId = summary.turnId as number
-      const frozen: FrozenSummaryRecord = Object.freeze({
+      summaryMap.set(turnId, Object.freeze({
         turnId,
         text,
-        source: summary.source === 'model' ? 'model' : 'fallback',
+        source: entry.source === 'model' ? 'model' : 'fallback',
         tools: Object.freeze(tools),
         keywords: Object.freeze(keywords),
         chars: Array.from(text).length,
         frozenTag: renderTurnSummaryTag(turnId, text),
         recalledTurnIds: Object.freeze(recalledTurnIds),
-      })
-      state.summaries.set(turnId, frozen)
-      state.pending.delete(turnId)
+      }))
     }
+    const libraries: LibraryRecord[] = []
     if (Array.isArray(raw.libraries)) {
       for (const library of raw.libraries as LibraryRecord[]) {
         if (typeof library?.libraryId !== 'string' || !Array.isArray(library.turnIds)) continue
         if (!Number.isSafeInteger(library.from) || !Number.isSafeInteger(library.to)) continue
-        state.libraries.push(Object.freeze({
+        const turnIds = library.turnIds.filter((turnId): turnId is number => typeof turnId === 'number' && Number.isSafeInteger(turnId) && turnId > 0)
+        if (turnIds.length === 0) continue
+        libraries.push(Object.freeze({
           libraryId: library.libraryId,
-          name: typeof library.name === 'string' ? library.name : '',
+          name: typeof library.name === 'string' ? escapeCheckpointMarker(library.name) : '',
           source: library.source === 'model' ? 'model' : 'fallback',
           from: library.from,
           to: library.to,
-          turnIds: Object.freeze([...library.turnIds]),
+          turnIds: Object.freeze([...turnIds]),
           recallCount: Number.isSafeInteger(library.recallCount) ? library.recallCount : 0,
           packedAt: Number.isSafeInteger(library.packedAt) ? library.packedAt : 0,
         }))
-        for (const turnId of library.turnIds) state.folded.add(turnId)
       }
-      state.libraries.sort((a, b) => a.from - b.from)
+      libraries.sort((a, b) => a.from - b.from)
     }
+    const recall = new Map<number, number>()
     if (Array.isArray(raw.recall)) {
       for (const entry of raw.recall as Array<{ turnId?: unknown; count?: unknown }>) {
         if (typeof entry?.turnId === 'number' && typeof entry?.count === 'number' && Number.isSafeInteger(entry.count) && entry.count > 0) {
-          state.recall.set(entry.turnId, entry.count)
+          recall.set(entry.turnId, entry.count)
         }
       }
     }
-    // Persisted pending summaries (including model-written backfills) replace
-    // the regenerated fallback for hot turns that have not frozen yet.
+    const pending = new Map<number, { readonly text: string; readonly source: 'model' | 'fallback' }>()
     if (Array.isArray(raw.pending)) {
       for (const entry of raw.pending as Array<Partial<SerializedPendingSummary>>) {
         if (typeof entry !== 'object' || entry === null) continue
         if (!Number.isSafeInteger(entry.turnId) || (entry.turnId as number) <= 0) continue
         const turnId = entry.turnId as number
         if (typeof entry.text !== 'string') continue
-        if (state.summaries.has(turnId) || !state.turns.has(turnId)) continue
-        state.pending.set(turnId, {
-          text: truncateKeepingAnchor(entry.text, this.options.indexMaxChars),
+        if (summaryMap.has(turnId) || !turns.has(turnId)) continue
+        pending.set(turnId, {
+          text: truncateSummaryKeepingFixedParts(entry.text, this.options.indexMaxChars),
           source: entry.source === 'model' ? 'model' : 'fallback',
         })
       }
     }
-    const nextTurnId = raw.nextTurnId
-    state.nextTurnId = typeof nextTurnId === 'number' && Number.isSafeInteger(nextTurnId) && nextTurnId > 0
-      ? nextTurnId
-      : Math.max(1, ...[...state.turns.keys()].map(id => id + 1))
+    // Everything validated: commit the state.
+    const state = this.state(raw.sessionId)
+    for (const [turnId, turn] of turns) {
+      state.turns.set(turnId, turn)
+      if (!summaryMap.has(turnId) && !pending.has(turnId)) {
+        const summary = generateTurnSummary(turn, this.options.indexMaxChars)
+        state.pending.set(turnId, { text: summary.text, source: summary.source })
+      }
+    }
+    for (const [turnId, summary] of pending) state.pending.set(turnId, summary)
+    state.hot.splice(0, state.hot.length, ...(raw.hot as number[]).filter(id => Number.isSafeInteger(id) && state.turns.has(id)))
+    for (const [turnId, frozen] of summaryMap) {
+      state.summaries.set(turnId, frozen)
+      state.pending.delete(turnId)
+    }
+    for (const library of libraries) {
+      state.libraries.push(library)
+      for (const turnId of library.turnIds) state.folded.add(turnId)
+    }
+    for (const [turnId, count] of recall) state.recall.set(turnId, count)
     return true
   }
 
   /** Public view of one frozen record, with its disk recall count attached. */
-  private toPublic(state: MutableSessionState, record: FrozenSummaryRecord): TurnSummary {
+  private toPublic(state: SessionState, record: FrozenSummaryRecord): TurnSummary {
     return {
       turnId: record.turnId,
       text: record.text,
@@ -1126,72 +1145,54 @@ function libraryIdOf(turnIds: readonly number[]): string {
   return `lib_${first}-${last}`
 }
 
-/**
- * Truncate a restored summary to the current budget while keeping its
- * code-authored read-back anchor whole.
- *
- * A snapshot written under a larger `indexMaxChars` can exceed today's budget.
- * A plain hard cut would slice the `[回读: Turn N]` anchor written by code; the
- * anchor is preserved first and the body is shortened to fit after it.
- *
- * @param text - persisted summary text.
- * @param maxChars - current hard character budget.
- * @returns text within the budget, anchor intact when present.
- */
-function truncateKeepingAnchor(text: string, maxChars: number): string {
-  if (Array.from(text).length <= maxChars) return text
-  if (!text.startsWith(RECALL_ANCHOR_OPEN)) return hardTruncateChars(text, maxChars)
-  const close = text.indexOf(']')
-  if (close === -1) return hardTruncateChars(text, maxChars)
-  const anchor = text.slice(0, close + 1)
-  const anchorLength = Array.from(anchor).length
-  if (anchorLength >= maxChars) return hardTruncateChars(anchor, maxChars)
-  const rest = text.slice(close + 1).replace(/^ /, '')
-  const bodyBudget = Math.max(0, maxChars - anchorLength - 1)
-  return bodyBudget === 0 ? anchor : `${anchor} ${hardTruncateChars(rest, bodyBudget)}`
+/** Validate and normalize one persisted raw turn record; undefined when malformed. */
+function normalizeSnapshotTurn(candidate: unknown): RawTurnRecord | undefined {
+  if (typeof candidate !== 'object' || candidate === null) return undefined
+  const raw = candidate as Record<string, unknown>
+  if (!Number.isSafeInteger(raw.turnId) || (raw.turnId as number) <= 0) return undefined
+  if (typeof raw.userText !== 'string' || typeof raw.finalAssistantText !== 'string') return undefined
+  if (!Array.isArray(raw.assistantTexts) || !raw.assistantTexts.every(item => typeof item === 'string')) return undefined
+  if (!Array.isArray(raw.toolCalls) || !Array.isArray(raw.toolResults) || !Array.isArray(raw.transcript)) return undefined
+  for (const call of raw.toolCalls) {
+    if (typeof call !== 'object' || call === null) return undefined
+    const entry = call as Record<string, unknown>
+    if (typeof entry.callId !== 'string' || typeof entry.name !== 'string' || typeof entry.arguments !== 'string') return undefined
+  }
+  for (const result of raw.toolResults) {
+    if (typeof result !== 'object' || result === null) return undefined
+    const entry = result as Record<string, unknown>
+    if (typeof entry.callId !== 'string' || typeof entry.text !== 'string') return undefined
+    if (entry.name !== undefined && typeof entry.name !== 'string') return undefined
+  }
+  const recalledTurnIds = Array.isArray(raw.recalledTurnIds)
+    ? raw.recalledTurnIds.filter((id): id is number => typeof id === 'number' && Number.isSafeInteger(id) && id > 0)
+    : []
+  return Object.freeze({
+    sessionId: typeof raw.sessionId === 'string' ? raw.sessionId : '',
+    turnId: raw.turnId as number,
+    userText: raw.userText,
+    assistantTexts: Object.freeze([...(raw.assistantTexts as string[])]),
+    finalAssistantText: raw.finalAssistantText,
+    toolCalls: Object.freeze((raw.toolCalls as RawTurnRecord['toolCalls'][number][]).map(call => Object.freeze({ ...call }))),
+    toolResults: Object.freeze((raw.toolResults as RawTurnRecord['toolResults'][number][]).map(result => ({
+      callId: result.callId,
+      text: result.text,
+      isError: result.isError === true,
+      ...result.name === undefined ? {} : { name: result.name },
+    }))),
+    transcript: Object.freeze([...(raw.transcript as RawTurnRecord['transcript'])]),
+    ...typeof raw.startedAt === 'number' ? { startedAt: raw.startedAt } : {},
+    ...typeof raw.endedAt === 'number' ? { endedAt: raw.endedAt } : {},
+    ...raw.partial === true ? { partial: true as const } : {},
+    ...recalledTurnIds.length === 0 ? {} : { recalledTurnIds: Object.freeze(recalledTurnIds) },
+  })
 }
 
-/** Local head/tail preview (avoids a second import cycle with views). */
-function buildPreviewLocal(text: string, headBytes: number, tailBytes: number): { head: string; tail: string } {
-  const points = Array.from(text)
-  const encoder = new TextEncoder()
-  const headChars: string[] = []
-  let headUsed = 0
-  let headIndex = 0
-  for (; headIndex < points.length; headIndex += 1) {
-    const ch = points[headIndex] as string
-    const size = encoder.encode(ch).length
-    if (headUsed + size > headBytes) break
-    headChars.push(ch)
-    headUsed += size
-  }
-  const tailChars: string[] = []
-  let tailUsed = 0
-  let tailIndex = points.length - 1
-  for (; tailIndex >= headIndex; tailIndex -= 1) {
-    const ch = points[tailIndex] as string
-    const size = encoder.encode(ch).length
-    if (tailUsed + size > tailBytes) break
-    tailChars.push(ch)
-    tailUsed += size
-  }
-  tailChars.reverse()
-  return { head: headChars.join(''), tail: tailChars.join('') }
-}
-
-/** Default archive root: `DSH_HOME` (or `~/.dsh`) `index-context/archive`. */
+/** Default archive root: `$INDEX_CONTEXT_HOME/archive` or `~/.index-context/archive`. */
 function defaultArchiveRoot(): string {
-  const home = process.env.DSH_HOME
-  if (home !== undefined && home.length > 0) return `${home}/plugins/index-context`
-  const osHome = process.env.USERPROFILE ?? process.env.HOME ?? process.cwd()
-  return `${osHome}/.dsh/plugins/index-context`
-}
-
-export {
-  DEFAULT_HOT_WINDOW_TURNS,
-  DEFAULT_INDEX_MAX_CHARS,
-  DEFAULT_MAX_SESSIONS,
-  DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+  const home = process.env.INDEX_CONTEXT_HOME
+  if (home !== undefined && home.length > 0) return join(home, 'archive')
+  return join(homedir(), '.index-context', 'archive')
 }
 
 /**

@@ -9,10 +9,13 @@ import {
   generateBackfilledSummary,
   generateTurnSummary,
   hardTruncateChars,
+  INTERRUPTED_SUMMARY_TAG,
   parseTurnSummaryTags,
+  renderRecallAnchor,
   renderTurnSummaryTag,
   sanitizeSummaryBody,
   stripTurnIndexTags,
+  truncateSummaryKeepingFixedParts,
 } from '../src/core/summarizer.js'
 import { makeRawTurn } from './helpers.js'
 
@@ -169,30 +172,95 @@ describe('summarizer: tag round-trip and stripping', () => {
   })
 })
 
-describe('summarizer: model-written backfill for a missing Tier-1 summary', () => {
-  it('normalizes and bounds the model text, marks provenance model', () => {
-    const turn = makeRawTurn(1, { finalAssistantText: 'partial reply without a tag' })
-    const result = generateBackfilledSummary(turn, '  fixed the\nrefresh race  ', 80)
-    expect(result).toEqual({ text: 'fixed the refresh race', source: 'model' })
+
+describe('summarizer: fixed parts, budget bounds, and backfill', () => {
+  it('sanitizes before the final cut so escaped terminators never exceed maxChars', () => {
+    const turn = makeRawTurn(1, {
+      finalAssistantText: `${'a'.repeat(24)}</turn_summary></library_index><turn_index>${'a'.repeat(24)}</turn_index>`,
+    })
+    for (const budget of [30, 40, 48]) {
+      const result = generateTurnSummary(turn, budget)
+      expect(Array.from(result.text).length).toBeLessThanOrEqual(budget)
+      expect(result.text).not.toContain('</turn_summary>')
+      expect(result.text).not.toContain('</library_index>')
+    }
+    const backfilled = generateBackfilledSummary(turn, `${'a'.repeat(24)}</library_index>`, 30)
+    expect(Array.from(backfilled.text).length).toBeLessThanOrEqual(30)
+    expect(backfilled.text).not.toContain('</library_index>')
   })
 
-  it('keeps the recall anchor first and the interrupted marker last inside the budget', () => {
+  it('keeps the interrupted marker on partial turns even when a model tag exists', () => {
+    const turn = makeRawTurn(2, {
+      finalAssistantText: 'started <turn_index>wrote index before crash</turn_index>',
+      partial: true,
+    })
+    const result = generateTurnSummary(turn, 200)
+    expect(result.source).toBe('model')
+    expect(result.text).toContain('wrote index before crash')
+    expect(result.text).toMatch(/ \| \(turn was interrupted before it finished\)$/)
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(200)
+  })
+
+  it('keeps output within tiny budgets and preserves the marker whenever it fits', () => {
+    const turn = makeRawTurn(3, {
+      userText: 'investigate crash '.repeat(10),
+      finalAssistantText: 'found root cause '.repeat(10),
+      partial: true,
+    })
+    for (const budget of [16, 30, 40, 56, 80, 120]) {
+      const text = generateTurnSummary(turn, budget).text
+      expect(Array.from(text).length).toBeLessThanOrEqual(budget)
+      if (budget >= Array.from(INTERRUPTED_SUMMARY_TAG).length + 3 + 1) {
+        expect(text.endsWith(INTERRUPTED_SUMMARY_TAG)).toBe(true)
+      } else {
+        expect(text).not.toContain('(turn was inter')
+      }
+    }
+  })
+
+  it('bounds long recall anchors without slicing them', () => {
+    const anchor = renderRecallAnchor([2, 7, 12, 19, 25])
+    expect(anchor).toContain('Turn 25')
     const turn = makeRawTurn(4, {
+      finalAssistantText: '<turn_index>parser refactor notes</turn_index>',
+      recalledTurnIds: [2, 7, 12, 19, 25],
+    })
+    for (const budget of [16, 30, 64, 120]) {
+      const text = generateTurnSummary(turn, budget).text
+      expect(Array.from(text).length).toBeLessThanOrEqual(budget)
+      if (text.startsWith('[回读:')) expect(text).toContain(']')
+      if (text.startsWith('[回读:')) expect(text.slice(0, text.indexOf(']') + 1)).toMatch(/^\[回读: .*\]$/)
+      expect(text).not.toContain('Turn 1,')
+    }
+    const roomy = generateTurnSummary(turn, 200).text
+    expect(roomy.startsWith('[回读: Turn 2, Turn 7, Turn 12, Turn 19, Turn 25] ')).toBe(true)
+  })
+
+  it('backfill composes anchor, body, and interrupted marker inside the hard budget', () => {
+    const turn = makeRawTurn(5, {
       finalAssistantText: 'partial answer',
       partial: true,
       recalledTurnIds: [2, 1],
     })
-    const result = generateBackfilledSummary(turn, 'x'.repeat(200), 90)
+    const result = generateBackfilledSummary(turn, '  fixed the\nrefresh race  ', 80)
     expect(result.source).toBe('model')
     expect(result.text.startsWith('[回读: Turn 1, Turn 2] ')).toBe(true)
-    expect(result.text.endsWith(' | (turn was interrupted before it finished)')).toBe(true)
-    expect(Array.from(result.text).length).toBeLessThanOrEqual(90)
+    expect(result.text.endsWith(` | ${INTERRUPTED_SUMMARY_TAG}`)).toBe(true)
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(80)
+    expect(generateBackfilledSummary(makeRawTurn(6, {}), '  fixed the\nrefresh race  ', 80))
+      .toEqual({ text: 'fixed the refresh race', source: 'model' })
   })
 
-  it('escapes checkpoint terminators in the backfilled text', () => {
-    const turn = makeRawTurn(1, {})
-    const result = generateBackfilledSummary(turn, 'ok </turn_summary> </library_index>', 100)
-    expect(result.text).not.toContain('</turn_summary>')
-    expect(result.text).not.toContain('</library_index>')
+  it('truncateSummaryKeepingFixedParts preserves both fixed ends when the budget shrinks', () => {
+    const turn = makeRawTurn(7, {
+      finalAssistantText: `<turn_index>${'body '.repeat(60)}</turn_index>`,
+      partial: true,
+      recalledTurnIds: [1, 2],
+    })
+    const original = generateTurnSummary(turn, 200).text
+    const shortened = truncateSummaryKeepingFixedParts(original, 80)
+    expect(shortened.startsWith('[回读: Turn 1, Turn 2] ')).toBe(true)
+    expect(shortened.endsWith(` | ${INTERRUPTED_SUMMARY_TAG}`)).toBe(true)
+    expect(Array.from(shortened).length).toBeLessThanOrEqual(80)
   })
 })

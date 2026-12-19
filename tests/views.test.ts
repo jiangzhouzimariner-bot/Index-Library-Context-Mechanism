@@ -5,7 +5,7 @@
 import { describe, expect, it } from 'vitest'
 import { join } from 'node:path'
 import { isSafeSessionSegment, sessionArchiveSegment, ToolOutputArchive } from '../src/core/archive.js'
-import { paginateLines, parseTurnRange, renderRawTurnText } from '../src/core/turn.js'
+import { paginateLines, renderRawTurnText } from '../src/core/turn.js'
 import {
   buildPreview,
   condenseSummaryText,
@@ -18,25 +18,6 @@ import {
   sortByRecall,
 } from '../src/core/views.js'
 import { makeRawTurn } from './helpers.js'
-
-describe('turn helpers: parseTurnRange', () => {
-  it('parses single turns and closed ranges', () => {
-    expect(parseTurnRange('3')).toEqual({ start: 3, end: 3 })
-    expect(parseTurnRange('2-6')).toEqual({ start: 2, end: 6 })
-    expect(parseTurnRange('2..6')).toEqual({ start: 2, end: 6 })
-    expect(parseTurnRange('2:6')).toEqual({ start: 2, end: 6 })
-    expect(parseTurnRange('6-2')).toEqual({ start: 2, end: 6 })
-  })
-
-  it('rejects malformed and zero-based expressions', () => {
-    expect(parseTurnRange(undefined)).toBeUndefined()
-    expect(parseTurnRange('')).toBeUndefined()
-    expect(parseTurnRange('0')).toBeUndefined()
-    expect(parseTurnRange('abc')).toBeUndefined()
-    expect(parseTurnRange('1-2-3')).toBeUndefined()
-    expect(parseTurnRange('0-5')).toBeUndefined()
-  })
-})
 
 describe('turn helpers: paginateLines', () => {
   const text = Array.from({ length: 10 }, (_, i) => `line-${i + 1}`).join('\n')
@@ -297,6 +278,26 @@ describe('archive helpers', () => {
       expect(await read).toEqual({ v: 3 })
     } finally {
       cleanupTempDir(dir)
+    }
+  })
+
+
+  it('reads archived payloads after the archive root is moved or copied', async () => {
+    const base = makeTempDir()
+    try {
+      const sourceRoot = join(base, 'source')
+      const archive = new ToolOutputArchive(sourceRoot)
+      const written = await archive.archive({ sessionId: 's1', toolName: 'bash', callId: 'c1', text: 'moved payload' })
+      const movedRoot = join(base, 'moved')
+      const { cpSync } = await import('node:fs')
+      cpSync(sourceRoot, movedRoot, { recursive: true })
+      const moved = new ToolOutputArchive(movedRoot)
+      const meta = await moved.readMeta(written.archiveId)
+      expect(meta?.sessionId).toBe('s1')
+      expect(meta?.payloadPath.startsWith(movedRoot)).toBe(true)
+      expect((await moved.readPage(written.archiveId))?.text).toContain('moved payload')
+    } finally {
+      cleanupTempDir(base)
     }
   })
 

@@ -15,10 +15,8 @@
  * @module dsh-plugin-index-context/plugin/library-summary
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { hardTruncateChars, normalizeSummaryText, sanitizeSummaryBody } from '../core/summarizer.js'
+import { summarizeAuxiliaryText } from './auxiliary-llm.js'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
@@ -99,29 +97,14 @@ export async function summarizeLibraryIndex(
   ctx: Context,
   input: LibraryIndexSummaryInput,
 ): Promise<string | undefined> {
-  const llm = ctx.get('llm')
-  if (llm === undefined) return undefined
-  const message: RequestMessage = {
-    role: 'user',
-    content: [{ type: 'text', text: renderLibraryIndexUserPrompt(input) }],
-  }
-  const options: GenerateOptions = {
+  return await summarizeAuxiliaryText(ctx, {
+    purpose: 'index-context-library',
+    sessionId: input.sessionId,
     provider: input.provider,
     model: input.model,
     system: renderLibraryIndexSystemPrompt(input.maxChars),
-    messages: [message],
-    sessionId: input.sessionId,
-    purpose: 'index-context-library',
+    userText: renderLibraryIndexUserPrompt(input),
+    maxChars: input.maxChars,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
-  }
-  const assembler = new BlockAssembler()
-  for await (const chunk of llm.stream(options)) assembler.push(chunk)
-  if (assembler.finish.kind !== 'stop') return undefined
-  let text = ''
-  for (const block of assembler.blocks()) {
-    if (block.type === 'text') text += block.text
-  }
-  const clean = normalizeSummaryText(text)
-  if (clean.length === 0) return undefined
-  return hardTruncateChars(sanitizeSummaryBody(clean), input.maxChars)
+  })
 }

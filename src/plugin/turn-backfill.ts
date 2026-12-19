@@ -14,11 +14,10 @@
  * @module dsh-plugin-index-context/plugin/turn-backfill
  */
 import type { Context } from '@deepseek-ai/cordis'
-import { BlockAssembler } from '@deepseek-ai/dsh-llm'
-import type { GenerateOptions, RequestMessage } from '@deepseek-ai/dsh-llm'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { hardTruncateChars, normalizeSummaryText, sanitizeSummaryBody, stripTurnIndexTags } from '../core/summarizer.js'
+import { normalizeSummaryText, stripTurnIndexTags } from '../core/summarizer.js'
 import type { RawTurnRecord } from '../core/types.js'
+import { summarizeAuxiliaryText } from './auxiliary-llm.js'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
@@ -150,29 +149,14 @@ export async function summarizeTurnBackfill(
   ctx: Context,
   input: TurnBackfillInput,
 ): Promise<string | undefined> {
-  const llm = ctx.get('llm')
-  if (llm === undefined) return undefined
-  const message: RequestMessage = {
-    role: 'user',
-    content: [{ type: 'text', text: renderTurnBackfillUserPrompt(input.turn, input.maxChars) }],
-  }
-  const options: GenerateOptions = {
+  return await summarizeAuxiliaryText(ctx, {
+    purpose: 'index-context-turn-backfill',
+    sessionId: input.sessionId,
     provider: input.provider,
     model: input.model,
     system: renderTurnBackfillSystemPrompt(input.maxChars),
-    messages: [message],
-    sessionId: input.sessionId,
-    purpose: 'index-context-turn-backfill',
+    userText: renderTurnBackfillUserPrompt(input.turn, input.maxChars),
+    maxChars: input.maxChars,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
-  }
-  const assembler = new BlockAssembler()
-  for await (const chunk of llm.stream(options)) assembler.push(chunk)
-  if (assembler.finish.kind !== 'stop') return undefined
-  let text = ''
-  for (const block of assembler.blocks()) {
-    if (block.type === 'text') text += block.text
-  }
-  const clean = normalizeSummaryText(text)
-  if (clean.length === 0) return undefined
-  return hardTruncateChars(sanitizeSummaryBody(clean), input.maxChars)
+  })
 }

@@ -44,8 +44,8 @@ export interface IndexContextFormFace extends SettingsFormActions {
   }
 }
 
-/** An integer field: empty clears, and only a safe integer >= minimum is accepted. */
-function integerField(field: string, minimum: number): SettingsFieldSpec {
+/** An integer field: empty clears, and only a safe integer in [minimum, maximum] is accepted. */
+function integerField(field: string, minimum: number, maximum: number): SettingsFieldSpec {
   return {
     field,
     format: value => typeof value === 'number' ? String(value) : '',
@@ -54,7 +54,7 @@ function integerField(field: string, minimum: number): SettingsFieldSpec {
       if (trimmed === '') return { kind: 'clear' }
       if (!/^-?\d+$/.test(trimmed)) return undefined
       const value = Number(trimmed)
-      return Number.isSafeInteger(value) && value >= minimum
+      return Number.isSafeInteger(value) && value >= minimum && value <= maximum
         ? { kind: 'set', value }
         : undefined
     },
@@ -89,10 +89,10 @@ export class IndexContextFormController {
   constructor(scope: SettingsFormScope<IndexContextSettings>) {
     const specs: SettingsFieldSpec[] = [
       MODE_FIELD,
-      integerField('hotWindowTurns', 1),
-      integerField('indexMaxChars', 16),
+      integerField('hotWindowTurns', 1, 10000),
+      integerField('indexMaxChars', 16, 100000),
       STRICT_GROUNDING_FIELD,
-      integerField('maxSessions', 1),
+      integerField('maxSessions', 1, 100000),
       settingsTextField('librarySummaryProvider'),
       settingsTextField('librarySummaryModel'),
     ]

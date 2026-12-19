@@ -204,11 +204,14 @@
   由代码硬写**，不是模型写的：本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是
   `[回读: Turn 3, Turn 12]`。缺少模型摘要的轮次（被中断、取消或截断）在仍处于热窗口期间只把
   确定性兜底当占位：在下轮第一步或撞线压库把它冻结之前，先由一次辅助调用
-  （`index-context-turn-backfill`）基于有界的原始轮次摘录补写摘要并替换待定兜底，代码硬写的
-  回读锚点与中断标记在 `indexMaxChars` 预算内保持完整（调用失败或无可用路由时保留兜底）。
-  一旦进入常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
+  （`index-context-turn-backfill`）基于有界的原始轮次摘录补写摘要并替换待定兜底（调用失败或无可用路由时
+  保留兜底）。代码硬写的回读锚点与中断标记在 `indexMaxChars` 预算内优先保持完整：回读轮次过多时
+  锚点会保留开头若干轮并以完整 `[...]` 收尾；预算足够时保留完整 `(turn was interrupted before it finished)`
+  标记，预算低于该固定开销（45 字符）时省略标记而不是把它截成半截；带模型 `<turn_index>` 的 partial
+  轮次也会补上中断标记。一旦进入常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
 - **二级 Tier-2 —— 库（无上级目录）。** 一个带库索引的 Tier-1 区间编组：所有成员摘要原文无损保留，
-  库的索引行在压库时由一次辅助模型调用基于成员摘要生成（失败时回退为按回读次数排序的确定性拼接）。
+  库的索引行在压库时由一次辅助模型调用基于成员摘要生成（失败时回退为按回读次数排序的确定性拼接）；
+  成员未变的重复压库沿用已有库记录（包括模型写的库索引与 `packedAt`），不会重复调用模型或降级成兜底。
   库只能**同级合并**，上面没有目录。常驻前缀里显示的就是库行：`lib_1-8 · turns 1-8 · <库索引>`。
 
 ### 字节锁定前缀排布（摘要之前没有任何动态字段）
@@ -279,7 +282,8 @@
 3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 已归档轮次的节点，包括被中断轮次的
    原文节点）被替换为**一个**合并后的 checkpoint，携带库区以及（若存在）常驻的被中断轮次摘要。
    常规预备压缩批次仍然永不重写旧 checkpoint —— 只有撞线才会把过期节点折叠掉，因此 `open_library`
-   不会遇到已被合并掉的库 id。被中断轮次的原始记录仍在冷账本里，可用 `get_turn_raw` 翻页读取。
+   不会遇到已被合并掉的库 id。被中断轮次的 partial 原始记录仍在冷账本里，可用 `get_turn_raw` 翻页读取；
+   若重试最终完成该轮，冷账本里的 partial 记录会被重试后的完整原始记录替换（已冻结的常驻摘要保持不可变）。
 4. **重试。** 因 provider 溢出触发时，让代理重试。
 5. **溢出时的未结束轮次。** 报溢出时仍未结束的开放轮次由第 0–3 步覆盖：以 `partial` 采纳、
    预备压缩成一级摘要（其兜底摘要带 `(turn was interrupted before it finished)`），其余常驻在
@@ -378,15 +382,16 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | 配置 | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- |
 | `mode` | `freeze` \| `rolling` | `freeze` | `freeze` 即**轮换预备压缩**：第 `2n` 轮跑完时把前 `n` 轮整批预备压缩（之后每 `n` 轮一批），因此前缀字节稳定；`rolling` 逐轮滑动（缓存命中率必定大幅下降） |
-| `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；轮换预备压缩模式下窗口上限 `2n` 轮，第 `2n` 轮跑完时一次性预备压缩最老 `n` 轮（之后每 `n` 轮一批） |
-| `indexMaxChars` | 整数 ≥ 16 | `200` | 单条不可变 Tier-1 摘要与 Tier-2 库索引行的硬字符上限 |
+| `hotWindowTurns` | 整数 1–10000 | `4` | 保留原文的热窗口大小 `n`；轮换预备压缩模式下窗口上限 `2n` 轮，第 `2n` 轮跑完时一次性预备压缩最老 `n` 轮（之后每 `n` 轮一批） |
+| `indexMaxChars` | 整数 16–100000 | `200` | 单条不可变 Tier-1 摘要与 Tier-2 库索引行的硬字符上限 |
 | `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
-| `maxSessions` | 整数 ≥ 1 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
+| `maxSessions` | 整数 1–100000 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
 | `librarySummaryProvider` | 字符串 | 未设置 | 压库时写入 Tier-2 库索引的那次辅助模型调用所用的 provider；留空跟随会话当前路由的 provider（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryModel` 相互独立覆盖 |
 | `librarySummaryModel` | 字符串 | 未设置 | 同一次 Tier-2 库索引调用所用的模型 id；留空跟随会话当前路由的模型（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryProvider` 相互独立覆盖 |
 
 内部常量（不在插件 Config 中暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**（引擎选项
-`toolOutputMaxBytes` 仍可覆盖）。
+`toolOutputMaxBytes` 仍可覆盖）。Config schema 与引擎校验使用同一组上下界；配置表单也会拒绝
+超出上界的整数，避免保存一个在读取时才抛错的值。
 
 ### 在 dsh 界面中配置
 
@@ -418,7 +423,8 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 
 两个常驻工具严格对齐 v1.0.0 极简 Schema：各只有一个必填 id。`get_turn_raw` 额外接受可选的
 `offset` 续读行号，其单页行数上限仍是内部安全值（120 行，最大 300）；
-`read_archived_output` 暴露 `offset` / `limit` / `keyword`（`limit` 上限 300）。
+`read_archived_output` 暴露 `offset` / `limit` / `keyword`（`limit` 上限 300），并且只会读取
+当前调用会话自己的落盘输出——其他会话的 `archive_id` 一律按未找到返回。
 
 **瞬态退场协议。** 瞬态读取结果在本轮连续推理期间完整保留（保缓存、不失忆）；跨轮时通过一次
 `SurfaceOp` 替换把正文剥离为极简占位并维持 `tool_call` 配对，原始内容仍在 append-only 日志中。
@@ -433,7 +439,8 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
    `<turn_index>…</turn_index>` 块（≤ `indexMaxChars` 字符），写明本轮主题、关键改动/结论，以及硬锚点
    （文件路径、核心函数/类名、报错码、最终结论）。该块是这一轮离开热窗口后的 Tier-1 摘要。
 
-这些标签由插件自有的 message projection 从模型可见历史中隐藏，append-only 原日志不会被修改。
+这些标签由插件自有的 message projection 从模型可见历史中隐藏，append-only 原日志不会被修改；
+插件挂载或重载时会扫描已有 assistant 消息并补写缺失的 strip 记录，历史轮次的标签同样被隐藏。
 
 ---
 
@@ -447,12 +454,18 @@ $DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-conte
     └── index-session.json                      # 引擎状态快照（摘要、待定/补写摘要、库、recall_count）
 ```
 
-快照以 50 ms 去抖写入，并在卸载时 flush；重新挂载时惰性恢复，因此重启既不会重复 ingest 同一轮，
-也不会丢回读计数。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）；待定摘要
-也会一并持久化，因此轮次冻结前的模型补写摘要在重载后仍保留。内存中最多
+快照以 50 ms 去抖写入，并在撞线/手动压库、摘要补写成功后立即 await 写盘，卸载时也会 flush；
+重新挂载或被淘汰后，`ensureState` 会先等待该会话的在途写入，再惰性恢复快照，并在恢复完成后
+才应用后续 `turn/end` 或压缩事件，因此重启既不会重复 ingest 同一轮，也不会丢回读计数或用空状态
+覆盖旧快照。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）；待定摘要与库的
+`source` 也会一并持久化，因此轮次冻结前的模型补写摘要、模型写的库索引在重载后仍保留。内存中最多
 保留 `maxSessions` 个会话状态，超出时淘汰最老的会话并先写盘；会话销毁（`session/disposed`）
-时也会写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
+时也会等排队事件落定后写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
 `readSessionSnapshot` 会等待在途写入，插件卸载时会等待所有排队写入完成。
+
+归档元数据只信任由 `sessionId` 与 `archiveId` 推导出的载荷路径；复制或迁移整个数据目录后，
+既有落盘输出仍可读取。插件的 DSH 数据根固定为 `$DSH_HOME/plugins/index-context`（或
+`~/.dsh/plugins/index-context`），并显式把 `<root>/archive` 传给核心引擎；核心自身不依赖 DSH 路径。
 
 ---
 
@@ -475,11 +488,13 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 | `tests/overflow.test.ts` | 无 80% 主动压缩；撞线把早先轮次压成一个库（旧库同级合并）并保留被中断轮次的常驻摘要；中断/漏采轮次先入库；零丢失 |
 | `tests/transient.test.ts` | 回读结果下一轮折叠；超 2 KiB 工具输出落盘 |
 | `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、极简工具 Schema |
-| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验 |
+| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验、live options、补写/库来源/快照加固 |
 | `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
-| `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底、补写摘要合成 |
+| `tests/summarizer.test.ts` | `<turn_index>` 提取、清洗后再截断、预算内 `[回读]` 锚点与中断标记、兜底/补写合成 |
 | `tests/turn-backfill.test.ts` | 缺失的一级摘要在下轮第一步与撞线压库前先补写；已冻结摘要不改写；失败保留兜底 |
 | `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；2 KiB 归档与 `read_archived_output` 分页；`get_turn_raw` 错误路径 |
+| `tests/library-summary.test.ts` | 模型写库索引、路由覆盖与失败兜底；成员未变的重复压库不重复调用模型；`compaction/summary` 记录真实路由 |
+| `tests/plugin-fixes.test.ts` | 替换事件过滤、溢出后 partial 轮次补全、淘汰/重载恢复、压缩前恢复与落盘、局部区域压缩、跨会话归档隔离、配置上界、归档失败回退、历史投影补写 |
 
 ## 设计说明
 
@@ -492,8 +507,9 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 - 表面折叠使用官方「影子价格」协议：`compaction/prune`（带 `shadowedRange` / `shadowedSeqs` /
   `shadowedTokenCount`）紧接一个带 `surfaceOp: { op: 'replace', … }` 与 `sourceEventSeqs` 的替换
   事件，因此 `ctx.tokenMeter` 的重放保持精确。
-- `4241e75` 的行为完整保留：中断轮次与挂载前轮次在任何替换前先被采纳（零丢失），
-  checkpoint 消息永远不会被当作 user 输入 ingest。
+- 中断轮次与挂载前轮次在任何替换前先被采纳（零丢失），checkpoint 消息与表面替换事件
+  永远不会被当作新轮次内容 ingest；message projection 定义在重载间共享同一对象身份，避免
+  存活会话的投影引用失效。
 
 ## 许可
 

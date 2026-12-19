@@ -126,11 +126,12 @@ export function applyTurnEvent(builder: RawTurnBuilder, event: TurnEventInput): 
       })
       // A successful `get_turn_raw` call is a mechanical read-back: its target
       // turn id goes into the read-back anchor. Same rule as the live adapter.
-      if (call?.name === 'get_turn_raw' && !isError) {
+      if (call?.name === 'get_turn_raw' && !isError && !text.includes(MISSING_TURN_RESULT)) {
         try {
           const parsed = JSON.parse(call.arguments) as { turn_id?: unknown }
-          if (typeof parsed.turn_id === 'number' && Number.isSafeInteger(parsed.turn_id) && parsed.turn_id > 0) {
-            builder.recalledTurnIds = [...(builder.recalledTurnIds ?? []), parsed.turn_id]
+          const recalled = parseTurnId(parsed.turn_id)
+          if (recalled !== undefined) {
+            builder.recalledTurnIds = [...(builder.recalledTurnIds ?? []), recalled]
           }
         } catch {
           // Malformed arguments never break the reducer.
@@ -205,9 +206,6 @@ export function collectTurn(
   }
   if (!open) return undefined
   if (!ended) builder.partial = true
-  if (builder.assistantTexts.length > 0) {
-    builder.finalAssistantText = builder.assistantTexts[builder.assistantTexts.length - 1]
-  }
   return finalizeRawTurn(builder)
 }
 
@@ -289,22 +287,23 @@ export function paginateLines(
 }
 
 /**
- * Parse a `turn_range` expression such as `3`, `2-5`, `2..5`, or `2:5`.
- * @param raw - caller expression.
- * @returns inclusive [start, end], or undefined when malformed.
- */export function parseTurnRange(raw: string | undefined): { start: number; end: number } | undefined {
-  if (raw === undefined) return undefined
-  const trimmed = raw.trim()
-  if (trimmed.length === 0) return undefined
-  const single = /^(\d+)$/.exec(trimmed)
-  if (single !== null) {
-    const value = Number(single[1])
-    return value > 0 ? { start: value, end: value } : undefined
+ * Canonicalize a model-supplied `turn_id` argument.
+ * Accepts a positive safe integer or a positive integer string (the JSON
+ * schema says integer, but models sometimes send `"1"`); rejects booleans,
+ * arrays, fractions, and non-positive values.
+ * @param value - raw argument value.
+ * @returns the positive turn id, or undefined when invalid.
+ */
+export function parseTurnId(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    return Number.isSafeInteger(value) && value > 0 ? value : undefined
   }
-  const range = /^(\d+)\s*(?:-|\.\.|:)\s*(\d+)$/.exec(trimmed)
-  if (range === null) return undefined
-  const start = Number(range[1])
-  const end = Number(range[2])
-  if (start <= 0 || end <= 0) return undefined
-  return start <= end ? { start, end } : { start: end, end: start }
+  if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+    const parsed = Number(value.trim())
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+  }
+  return undefined
 }
+
+/** Failure text shared by the generic and DSH `get_turn_raw` tools. */
+export const MISSING_TURN_RESULT = "does not exist in this session's cold ledger"

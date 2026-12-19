@@ -19,7 +19,6 @@
  *
  * @module dsh-plugin-index-context/core/views
  */
-import { renderTurnSummaryTag } from './summarizer.js'
 import type { ArchivePage, LibraryRecord, TurnSummary } from './types.js'
 
 /** One Tier-1 summary entry as rendered into the immutable block. */
@@ -53,11 +52,6 @@ export const CHECKPOINT_NOTE = [
   'Full lossless raw records stay in the cold ledger: call `get_turn_raw` with a turn id, or `open_library` with a library id, to verify details before answering.',
   'Turns after this checkpoint remain verbatim below.',
 ].join('\n')
-
-/** Render a single immutable Tier-1 summary tag line (text already sanitized by summarize). */
-export function renderFrozenSummaryTag(turnId: number, text: string): string {
-  return renderTurnSummaryTag(turnId, text)
-}
 
 /** Shorten one summary text for a library digest. */
 export function condenseSummaryText(text: string, budget: number): string {

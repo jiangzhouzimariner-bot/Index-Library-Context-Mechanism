@@ -36,9 +36,10 @@ import type {
   ManualCompactAgentContext,
 } from '@deepseek-ai/dsh-compaction'
 import type { CommandId } from '@deepseek-ai/dsh-commands/types'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, createUserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { extractTextContent } from '@deepseek-ai/dsh-llm/message'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
+import { isReplacementSurfaceEvent } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionSeq } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-token-meter'
@@ -65,6 +66,9 @@ import { summarizeTurnBackfill } from './turn-backfill.js'
 export function normalizeSessionEvents(events: readonly SessionEvent[]): TurnEventInput[] {
   const normalized: TurnEventInput[] = []
   for (const event of events) {
+    // Surface replacements (folded transient reads, compaction checkpoints)
+    // shadow existing nodes instead of appending new turn content.
+    if (isReplacementSurfaceEvent(event)) continue
     switch (event.type) {
       case 'turn/start':
         normalized.push({ type: 'turn/start', turn: event.data.turn, time: event.time })
@@ -118,7 +122,7 @@ export function normalizeSessionEvents(events: readonly SessionEvent[]): TurnEve
  * events walk back to the nearest turn boundary. Results are memoized per node
  * seq when a cache is supplied.
  */
-export function turnOfSurfaceNode(
+function turnOfSurfaceNode(
   session: Session,
   seq: SessionSeq,
   cache?: Map<number, number | undefined>,
@@ -144,7 +148,7 @@ export function turnOfSurfaceNode(
 }
 
 /** Find the open turn by walking back from the log tail (no full snapshot copy). */
-export function findOpenTurnInSession(session: Session): number | null {
+function findOpenTurnInSession(session: Session): number | null {
   for (let cursor = Number(session.seq) - 1; cursor >= 0; cursor -= 1) {
     const event = session.eventAt(cursor as SessionSeq)
     if (event?.type === 'turn/end') return null
@@ -154,7 +158,7 @@ export function findOpenTurnInSession(session: Session): number | null {
 }
 
 /** Deterministic local heuristic token estimate (content chars / 4 + role overhead). */
-export function heuristicMessageTokens(content: readonly ContentBlock[]): number {
+function heuristicMessageTokens(content: readonly ContentBlock[]): number {
   const text = extractTextContent(content)
   return Math.ceil(Array.from(text).length / 4) + 4
 }
@@ -179,6 +183,22 @@ export interface LibrarySummaryRoute {
   readonly model?: string | undefined
 }
 
+/** Adapter hooks injected by the plugin: restore lazy state and persist snapshots after mutations. */
+export interface CompactionHooks {
+  readonly ensureState?: (sessionId: string) => Promise<void>
+  readonly persistSnapshot?: (sessionId: string) => Promise<void>
+}
+
+interface EffectiveSummaryRoute {
+  readonly provider: string
+  readonly model: string
+}
+
+interface LibraryIndexOutcome {
+  readonly name?: string
+  readonly route?: EffectiveSummaryRoute
+}
+
 /** Pick the first non-empty trimmed candidate. */
 function firstNonEmpty(...candidates: (string | undefined)[]): string | undefined {
   for (const candidate of candidates) {
@@ -201,11 +221,25 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     engine: IndexContextEngine,
     options: ResolvedIndexContextOptions,
     summaryRoute: () => LibrarySummaryRoute = () => ({}),
+    hooks: CompactionHooks = {},
   ) {
     super(ctx)
     this.engine = engine
     this.options = options
     this.summaryRoute = summaryRoute
+    this.hooks = hooks
+  }
+
+  private readonly hooks: CompactionHooks
+
+  /** Restore a lazy session snapshot before touching engine state. */
+  private async ensureState(session: Session): Promise<void> {
+    await this.hooks.ensureState?.(String(session.id))
+  }
+
+  /** Persist the session snapshot after an engine mutation. */
+  private async persist(sessionId: string): Promise<void> {
+    await this.hooks.persistSnapshot?.(sessionId)
   }
 
   /** Read the current engine instance (used by the plugin adapter). */
@@ -342,6 +376,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     if (trigger !== 'context-overflow') return null
     const session = agent.session
     const sessionId = String(session.id)
+    await this.ensureState(session)
     // The open turn is being abandoned, so it must be adopted and summarised too.
     // Its summary stays resident in the checkpoint; earlier turns go into the library.
     const openTurn = findOpenTurnInSession(session)
@@ -354,14 +389,19 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const keepResident = openTurn === null ? [] : [openTurn]
     // Ask the routed model for the Tier-2 library index first; a failed or
     // unavailable call falls back to the deterministic digest inside packLibrary.
-    const libraryName = await this.libraryIndexName(session, agent, keepResident, signal)
+    const library = await this.libraryIndexName(session, agent, keepResident, signal)
     signal.throwIfAborted()
     const packed = this.engine.packLibrary(sessionId, {
       ...keepResident.length === 0 ? {} : { keepResidentTurnIds: keepResident },
-      ...libraryName === undefined ? {} : { libraryName },
+      ...library.name === undefined ? {} : { libraryName: library.name },
     })
     this.markPending(sessionId, packed.archivedTurnIds)
-    return this.collisionFlush(session, packed, { signal })
+    const result = this.collisionFlush(session, packed, {
+      signal,
+      ...library.route === undefined ? {} : { summaryRoute: library.route },
+    })
+    await this.persist(sessionId)
+    return result
   }
 
   /**
@@ -374,13 +414,16 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     sourceCommandId?: CommandId,
   ): Promise<CompactionResult | null> {
     signal.throwIfAborted()
+    let taskStarted = false
     try {
       return await agent.runMaintenance(async (agentSignal) => {
+        taskStarted = true
         const operationSignal = AbortSignal.any([agentSignal, signal])
         try {
           operationSignal.throwIfAborted()
           const session = agent.session
           const sessionId = String(session.id)
+          await this.ensureState(session)
           // `/compact` must fold everything the model currently sees, including an
           // interrupted turn that never reached the live ingestion path. The
           // interrupted turn's summary stays resident; earlier turns go into the library.
@@ -393,34 +436,54 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           const keepResident = openTurn === null ? [] : [openTurn]
           // Ask the routed model for the Tier-2 library index first; a failed or
           // unavailable call falls back to the deterministic digest inside packLibrary.
-          const libraryName = await this.libraryIndexName(session, agent, keepResident, operationSignal)
+          const library = await this.libraryIndexName(session, agent, keepResident, operationSignal)
           operationSignal.throwIfAborted()
           const packed = this.engine.packLibrary(sessionId, {
             ...keepResident.length === 0 ? {} : { keepResidentTurnIds: keepResident },
-            ...libraryName === undefined ? {} : { libraryName },
+            ...library.name === undefined ? {} : { libraryName: library.name },
           })
           this.markPending(sessionId, packed.archivedTurnIds)
-          const result = this.collisionFlush(session, packed, {
-            signal: operationSignal,
-            ...sourceCommandId === undefined ? {} : { sourceCommandId },
-          })
-          if (result !== null) await this.ctx.sessions.flush(session)
+          let result: CompactionResult | null
+          try {
+            result = this.collisionFlush(session, packed, {
+              signal: operationSignal,
+              ...sourceCommandId === undefined ? {} : { sourceCommandId },
+              ...library.route === undefined ? {} : { summaryRoute: library.route },
+            })
+          } catch (error: unknown) {
+            throw new ManualCompactionError('commit', 'manual compaction failed to commit the checkpoint', { cause: error })
+          }
+          if (result !== null) {
+            try {
+              await this.ctx.sessions.flush(session)
+            } catch (error: unknown) {
+              throw new ManualCompactionError('persistence', 'manual compaction failed to flush the session log', { cause: error })
+            }
+          }
+          try {
+            await this.persist(sessionId)
+          } catch (error: unknown) {
+            throw new ManualCompactionError('persistence', 'manual compaction failed to persist the index snapshot', { cause: error })
+          }
           return result
         } catch (error: unknown) {
-          if (agentSignal.aborted && operationSignal.reason === agentSignal.reason) {
+          if (error instanceof ManualCompactionError) throw error
+          if (operationSignal.aborted) {
             throw new ManualCompactionError('cancelled', 'manual compaction was cancelled', { cause: error })
           }
-          operationSignal.throwIfAborted()
           throw error
         }
       })
     } catch (error: unknown) {
       if (error instanceof ManualCompactionError) throw error
-      throw new ManualCompactionError(
-        'busy',
-        'manual compaction requires an idle agent with no waking queued work',
-        { cause: error },
-      )
+      if (!taskStarted) {
+        throw new ManualCompactionError(
+          'busy',
+          'manual compaction requires an idle agent with no waking queued work',
+          { cause: error },
+        )
+      }
+      throw new ManualCompactionError('summary', 'manual compaction failed to prepare the checkpoint', { cause: error })
     }
   }
 
@@ -452,6 +515,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   ): Promise<number> {
     signal?.throwIfAborted()
     const sessionId = String(session.id)
+    await this.ensureState(session)
     const turns = this.engine.fallbackPendingTurns(sessionId)
     if (turns.length === 0) return 0
     const header = session.requestHeader()?.config
@@ -479,6 +543,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
         this.warn(`index-context: turn summary backfill failed for turn ${turn.turnId}: ${String(error)}`)
       }
     }
+    if (replaced > 0) await this.persist(sessionId)
     return replaced
   }
 
@@ -496,7 +561,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     agent: CompactionAgentContext,
     keepResidentTurnIds: readonly number[],
     signal?: AbortSignal,
-  ): Promise<string | undefined> {
+  ): Promise<LibraryIndexOutcome> {
     const sessionId = String(session.id)
     const kept = new Set(keepResidentTurnIds)
     const turnIds = [...new Set([...this.engine.archivedTurns(sessionId), ...this.engine.hotTurns(sessionId)])]
@@ -508,7 +573,14 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       if (summary === undefined) continue
       members.push({ turnId, text: summary.text, recallCount: summary.recallCount })
     }
-    if (members.length === 0) return undefined
+    if (members.length === 0) return {}
+    // An unchanged membership reuses the existing library record byte-for-byte;
+    // never call the model (or downgrade a model-written index) on a no-op pack.
+    const existing = this.engine.libraries(sessionId)
+    const unchanged = existing.length === 1
+      && existing[0].turnIds.length === members.length
+      && existing[0].turnIds.every((turnId, index) => turnId === members[index].turnId)
+    if (unchanged) return {}
     // Configured override first; then the last routed request records the
     // session's live route, and the agent's options are the fallback when the
     // log carries no request header yet.
@@ -516,7 +588,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const route = session.requestHeader()?.config
     const provider = firstNonEmpty(override.provider, route?.provider, agent.options.provider)
     const model = firstNonEmpty(override.model, route?.model, agent.options.model)
-    if (provider === undefined || model === undefined) return undefined
+    if (provider === undefined || model === undefined) return {}
     try {
       const name = await summarizeLibraryIndex(this.ctx, {
         sessionId: session.id,
@@ -529,11 +601,11 @@ export class IndexContextCompactionEngine extends CompactionEngine {
         ...signal === undefined ? {} : { signal },
       })
       signal?.throwIfAborted()
-      return name
+      return name === undefined ? {} : { name, route: { provider, model } }
     } catch (error: unknown) {
       if (signal?.aborted === true) throw error
       this.warn(`index-context: library index summarization failed, using deterministic digest: ${String(error)}`)
-      return undefined
+      return {}
     }
   }
 
@@ -549,6 +621,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   ): Promise<CompactionResult> {
     signal?.throwIfAborted()
     const session = agent.session
+    const sessionId = String(session.id)
+    await this.ensureState(session)
     const nodes = [...session.surface.nodes]
     const startIdx = nodes.indexOf(start)
     const endIdx = nodes.indexOf(end)
@@ -569,6 +643,11 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     }
     const owner = findOpenTurnInSession(session)
     if (owner === null) throw new Error('compactRegion: no open turn — automatic compaction events must be enclosed in a turn')
+    // Make sure every covered turn is in the cold ledger and gets its model
+    // backfill before its summary is frozen into this checkpoint.
+    this.adoptMissingTurns(session, { includeOpenTurn: true })
+    await this.backfillMissingSummaries(session, agent.options, signal)
+    signal?.throwIfAborted()
     const turnCache = new Map<number, number | undefined>()
     const covered = new Set<number>()
     for (let index = startIdx; index <= endIdx; index += 1) {
@@ -576,14 +655,24 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       const turn = turnOfSurfaceNode(session, seq, turnCache)
       if (turn !== undefined) covered.add(turn)
     }
-    const sessionId = String(session.id)
-    if (covered.size > 0) {
-      const outcome = this.engine.archiveTurns(sessionId, [...covered], 'region')
-      if (outcome.archivedTurnIds.length > 0) this.markPending(sessionId, outcome.archivedTurnIds)
-    }
+    const coveredIds = [...covered].sort((a, b) => a - b)
+    if (coveredIds.length > 0) this.engine.archiveTurns(sessionId, coveredIds, 'region')
     const shadowedSeqs = nodes.slice(startIdx, endIdx + 1)
-    const checkpointText = this.engine.renderCheckpoint(sessionId)
-    return this.commitCheckpoint(session, shadowedSeqs, checkpointText, { owner, signal })
+    const shadowsCheckpoint = shadowedSeqs.some(seq => {
+      const event = session.eventAt(seq)
+      return event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)
+    })
+    const checkpointText = this.engine.renderBatchCheckpoint(sessionId, coveredIds, {
+      includeLibraries: shadowsCheckpoint,
+    })
+    const result = this.commitCheckpoint(session, shadowedSeqs, checkpointText, { owner, signal })
+    const pending = this.pendingArchived.get(sessionId)
+    if (pending !== undefined) {
+      for (const turnId of coveredIds) pending.delete(turnId)
+      if (pending.size === 0) this.pendingArchived.delete(sessionId)
+    }
+    await this.persist(sessionId)
+    return result
   }
 
   /**
@@ -604,7 +693,11 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   collisionFlush(
     session: Session,
     packed: { readonly packedLibraries: readonly LibraryRecord[]; readonly weights?: string },
-    options: { readonly signal?: AbortSignal; readonly sourceCommandId?: CommandId } = {},
+    options: {
+      readonly signal?: AbortSignal
+      readonly sourceCommandId?: CommandId
+      readonly summaryRoute?: EffectiveSummaryRoute
+    } = {},
   ): CompactionResult | null {
     options.signal?.throwIfAborted()
     const sessionId = String(session.id)
@@ -670,6 +763,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       owner,
       ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
       ...options.signal === undefined ? {} : { signal: options.signal },
+      ...options.summaryRoute === undefined ? {} : { summaryRoute: options.summaryRoute },
     })
     // Record the mechanical recall-weight snapshot this pack carried (the
     // `[库内回读权重: …]` line). It is ignorable metadata only: Tier-1 summaries
@@ -775,12 +869,16 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     session: Session,
     shadowedSeqs: readonly SessionSeq[],
     checkpointText: string,
-    options: { readonly owner: number | null; readonly sourceCommandId?: CommandId; readonly signal?: AbortSignal },
+    options: {
+      readonly owner: number | null
+      readonly sourceCommandId?: CommandId
+      readonly signal?: AbortSignal
+      readonly summaryRoute?: EffectiveSummaryRoute
+    },
   ): CompactionResult {
     const summary: ContentBlock[] = [{ type: 'text', text: checkpointText }]
-    const header = session.requestHeader()
-    const provider = header?.config.provider ?? 'index-context'
-    const model = header?.config.model ?? 'deterministic-index-context'
+    const provider = options.summaryRoute?.provider ?? 'index-context'
+    const model = options.summaryRoute?.model ?? 'deterministic-index-context'
     const shadowedRange = { start: shadowedSeqs[0] as SessionSeq, end: shadowedSeqs[shadowedSeqs.length - 1] as SessionSeq }
     const shadowedTokenCount = this.priceShadowed(session, shadowedSeqs)
     const compactionId = CompactionId(randomUUID())
@@ -838,13 +936,4 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     }
   }
 
-  /** Context-window overflow code re-exported for the plugin's request-error listener. */
-  static get overflowCode(): typeof CONTEXT_WINDOW_EXCEEDED_CODE {
-    return CONTEXT_WINDOW_EXCEEDED_CODE
-  }
-}
-
-/** Whether a surface node is a checkpoint message written by this engine. */
-export function isIndexCheckpointEvent(event: SessionEvent | undefined): boolean {
-  return event?.type === 'user/message' && isCompactCheckpointSource(event.data.source)
 }

@@ -76,6 +76,7 @@ export const Config: z<Config, RuntimeConfig> = z.object({
   hotWindowTurns: z
     .number()
     .min(1)
+    .max(10000)
     .step(1)
     .default(4)
     .description('Verbatim hot-window size n. In freeze mode the window holds up to 2n turns and freezes the oldest n at the end of turn 2n.')
@@ -83,6 +84,7 @@ export const Config: z<Config, RuntimeConfig> = z.object({
   indexMaxChars: z
     .number()
     .min(16)
+    .max(100000)
     .step(1)
     .default(200)
     .description('Hard character limit for one immutable Tier-1 turn summary and the model-written Tier-2 library index line.')
@@ -95,6 +97,7 @@ export const Config: z<Config, RuntimeConfig> = z.object({
   maxSessions: z
     .number()
     .min(1)
+    .max(100000)
     .step(1)
     .default(32)
     .description('Maximum number of session states kept in memory at once; the oldest session is evicted to disk when a new one would exceed the cap.')

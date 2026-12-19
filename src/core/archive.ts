@@ -2,10 +2,10 @@
  * Session-isolated, disk-backed archive for oversized tool outputs and the
  * cold-ledger snapshot store.
  *
- * Files are written under `<root>/<sessionSegment>/tools/<archiveId>.txt` with
- * an index metadata record under `<root>/.index/<archiveId>.json`, so the
- * archive is isolated by session id and survives context folding. Writes are
- * atomic (temp file + rename) and content-addressed by sha256.
+ * Files are written under `<root>/<sessionSegment>/<archiveId>.txt` with an
+ * index metadata record under `<root>/.index/<archiveId>.json`, so the archive
+ * is isolated by session id and survives context folding. Writes are atomic
+ * (temp file + rename) and content-addressed by sha256.
  *
  * @module dsh-plugin-index-context/core/archive
  */
@@ -138,9 +138,17 @@ export class ToolOutputArchive {
       if (String(meta.archiveId) !== archiveId) return undefined
       // Never trust a stored absolute path: re-derive the payload path from the
       // validated session id and archive id so a tampered metadata file cannot
-      // make the reader open an arbitrary file on disk.
-      const expected = join(this.sessionDir(meta.sessionId), `${archiveId}.txt`)
-      if (resolve(meta.payloadPath) !== resolve(expected)) return undefined
+      // make the reader open an arbitrary file on disk. A previously written
+      // path is accepted only when its trailing session-segment/file pair is the
+      // expected one, so a moved or copied archive root remains readable.
+      const expected = resolve(join(this.sessionDir(meta.sessionId), `${archiveId}.txt`))
+      const stored = resolve(meta.payloadPath)
+      if (stored !== expected) {
+        const tail = meta.payloadPath.split(/[\\/]/).slice(-2)
+        if (tail.length !== 2 || tail[0] !== sessionArchiveSegment(meta.sessionId) || tail[1] !== `${archiveId}.txt`) {
+          return undefined
+        }
+      }
       return { ...meta, payloadPath: expected }
     } catch {
       return undefined
@@ -172,7 +180,7 @@ export class ToolOutputArchive {
       const page = paginateLines(body, offset, limit)
       return { archiveId, ...page }
     }
-    const lines = body.split('\n')
+    const lines = body.length === 0 ? [] : body.split('\n')
     const lower = keyword.toLowerCase()
     const matches: number[] = []
     for (let index = 0; index < lines.length; index += 1) {

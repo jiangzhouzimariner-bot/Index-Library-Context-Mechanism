@@ -166,12 +166,14 @@ export function createIndexContextTools(engine: IndexContextEngine): ToolDefinit
       render: (_args, value) => [{ type: 'text', text: value.text }],
     },
     isConcurrencySafe: () => true,
-    async execute(args) {
+    async execute(args, exec) {
+      const sessionId = sessionIdOf(exec)
       const offset = clampInt(args.offset, 1, 1, Number.MAX_SAFE_INTEGER)
       const limit = clampInt(args.limit, DEFAULT_ARCHIVE_LINES, 1, MAX_READ_LINES)
       const result = await engine.readArchivedOutput(args.archive_id.trim(), {
         offset,
         limit,
+        sessionId,
         ...args.keyword === undefined ? {} : { keyword: args.keyword },
       })
       if (result === undefined) {
