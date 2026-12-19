@@ -1,436 +1,338 @@
 # dsh-plugin-index-context
 
-A two-tier lossless index library for **DeepSeek Harness (dsh)** — a byte-locked,
-KV-cache-friendly replacement for destructive LLM compaction.
+面向 **DeepSeek Harness (dsh)** 的两级无损索引库插件 —— 用「不可变单轮摘要 + 二级库」这两级目录
+替代破坏性的整段 LLM 压缩。每轮离开热窗口后成为 **一级不可变单轮摘要（Tier-1）**，严格追加在上一批
+之后，前缀 KV Cache 稳定命中；撞线兜底时，早先的一级摘要结合磁盘上的 `recall_count` 压成 **一个
+二级库（Tier-2）**，被中断的开放轮次则把它的 Tier-1 摘要保留在常驻 checkpoint 里。所有原始轮次留在
+冷账本里零丢失，通过三个瞬态检索工具按需回读。
 
-Turns leave the hot window as **immutable single-turn summaries (Tier-1)**, appended
-strictly after the previous batch so a prefix KV cache keeps hitting. When context
-overflows, earlier summaries are folded into one **library (Tier-2)**, guided by a silent
-disk-side `recall_count`, while an interrupted open turn keeps its Tier-1 summary resident
-in the checkpoint. Every raw turn stays in a lossless cold ledger, reachable through three
-ephemeral retrieval tools.
-
-`dsh plugin add` · Apache-2.0 · Cordis plugin · `dsh-plugin` topic
+`dsh plugin add` · Apache-2.0 · Cordis 插件 · GitHub topic `dsh-plugin`
 
 ---
 
-## ⚠️ Architecture applicability — read this first
+## ⚠️ 架构适用性声明（请先读这一段）
 
-**This mechanism was not designed for dsh.** Its full form relies on two primitives a
-harness normally provides:
+**这套机制原本不是为 dsh 设计的。** 它的完整形态依赖 Harness 提供的两个原语：
 
-1. **automatic truncation of oversized tool output to disk** (the model never sees the
-   full blob), and
-2. **`ephemeral` paginated read-back** — a read result is visible for exactly one turn
-   and is then folded to a tiny placeholder, so a retrieval never permanently inflates
-   the context.
+1. **工具大输出自动截断落盘** —— 模型永远看不到完整的巨型输出；
+2. **`ephemeral` 瞬态分页读取** —— 回读结果只在当前这一轮可见，下一轮立刻折叠成极简占位，
+   因此「检索」不会永久抬高上下文。
 
-**dsh's stock tool layer has neither.** This plugin carries a DSH compatibility layer
-for both, and says so wherever it matters:
+**dsh 默认的工具层这两点都没有。** 本插件携带一层面向 dsh 的**兼容保护层**，并在所有相关位置明确
+标注：
 
-| primitive | how this plugin emulates it | residual gap |
+| 原语 | 本插件的模拟方式 | 残留差距 |
 | --- | --- | --- |
-| oversized tool output → disk | `tools/post-execute` waterfall archives any non-retrieval tool output over **2 KiB** and returns a compact placeholder with head/tail previews; `read_archived_output` pages it back | the placeholder still carries about 1.6 KiB of head/tail preview; very large outputs still cost a little context |
-| `ephemeral` read-back | `open_library` / `get_turn_raw` / `read_archived_output` results are folded to a placeholder **on the next turn** | the full page is visible for one turn, and the model can re-read it |
+| 工具大输出落盘 | 通过 `tools/post-execute` waterfall 拦截：除检索工具外，超过 **2 KiB** 的输出写入磁盘，回给模型一个带首尾预览的紧凑占位；`read_archived_output` 负责分页回读 | 占位仍带约 1.6 KiB 首尾预览，超大输出仍会占一点上下文 |
+| `ephemeral` 瞬态回读 | `open_library` / `get_turn_raw` / `read_archived_output` 的结果在**下一轮**被折叠成占位 | 完整一页会存活一轮，且模型可以重复读取 |
 
-**Consequence:** the design holds up well for long conversations of ordinary messages
-and normal-sized tool calls. It **can still blow the window within a few turns** if the
-agent repeatedly reads very large files, dumps giant logs, or pastes huge terminal output —
-a single such turn may exceed the hot window before anything can be folded.
+**结论：** 对于「普通对话 + 正常尺寸工具调用」的长会话，本机制表现良好。但若代理**频繁读取超大文件、
+打印巨型日志、粘贴海量终端输出**，仍**可能几轮内撑爆上下文** —— 因为单轮就可能超过整个热窗口，
+折叠还没来得及发生。
 
-In that regime the **scheduled pre-compaction path is never reached**: the provider overflow fires mid-turn,
-and the `agent/request-error` handler adopts the unfinished turn, packs earlier turns into
-one library, keeps the interrupted turn's Tier-1 summary resident, replaces the prefix with
-one checkpoint, and returns `retry`. That keeps the
-session alive and lossless, but the turn is split across multiple context windows. Scheduled
-batches only run when `2n` turns fit inside the window (see
-[Scenario comparison](#scenario-comparison--light-chat-chat-development-extreme)).
+在这种负载下 **轮换预备压缩路径根本走不到**：provider 溢出会在轮内触发，`agent/request-error` 处理会把
+未结束的轮次采纳、把更早的轮次压成一个库、保留被中断轮次的 Tier-1 摘要、用单个 checkpoint 替换前缀
+并返回 `retry`。会话因此不丢数据、能继续跑，但这一轮被拆到多个上下文窗口里完成。轮换预备压缩批次只有在
+`2n` 轮能放进窗口时才会发生（见下面的[场景对比](#场景对比--轻对话--对话--常规开发--极限)）。
 
-**Mitigations if you hit that:**
+**撞上时的缓解手段：**
 
-- lower `hotWindowTurns` so `2n` turns fit inside the window (e.g. `1`–`2` for very
-  large development turns);
-- lower `indexMaxChars` so summaries stay cheap;
-- keep individual tool outputs small (paging / grep-style tools / `read_archived_output`)
-  rather than dumping whole files;
-- when the window does overflow, the provider-error handler adopts everything still in the
-  log, packs earlier turns into one library while keeping the interrupted turn's summary
-  resident, and returns `retry`, so the event is **recoverable**.
+- 调小 `hotWindowTurns`，让 `2n` 轮能放进窗口（例如对很大的开发轮次用 `1`–`2`）；
+- 调小 `indexMaxChars`，让摘要更便宜；
+- 让单次工具输出保持小体积（分页读取、grep 类工具、`read_archived_output` 翻页），而不是整文件倾倒；
+- 真的溢出时，provider-error 处理会把日志里仍在上下文的内容全部采纳，把更早的轮次压成一个库并保留
+  被中断轮次的 Tier-1 摘要，返回 `retry`，是可恢复事件。
 
-The engine in `src/core` has **zero Cordis/dsh imports** and can be ported to a harness
-that ships both primitives.
+`src/core` 这一层**零 Cordis / dsh 运行时依赖**，可移植到具备上述两个原语的 Harness。
 
 ---
 
-## Why not just compact?
+## 为什么不直接「压缩」？
 
-| strategy | prefix stability across turns | detail retention | tokens per turn | failure mode |
+| 策略 | 跨轮前缀稳定性 | 细节保留 | 每轮 Token | 失效模式 |
 | --- | --- | --- | --- | --- |
-| **Sliding window** (drop oldest) | ❌ prefix shifts every turn → KV cache miss on the whole prompt | ❌ forgotten forever | flat | silent amnesia: the model confidently invents what it dropped |
-| **Full LLM compaction** (summarize everything) | ❌ the summary is rewritten on every compaction → prefix changes | ⚠️ lossy paraphrase, can hallucinate | flat | expensive, non-deterministic, and it destroys the cache it was meant to save |
-| **Two-tier index library** (this plugin) | ✅ Tier-1 summaries are append-only; Tier-2 libraries change only on a collision pack | ✅ raw turns stay in the cold ledger and are pageable | low (library names + compact tags) | retrieval discipline is required — hence the strict grounding rule |
+| **滑动窗口**（丢最旧） | ❌ 前缀每轮前移 → 整个 prompt 的 KV Cache 失效 | ❌ 永久遗忘 | 平坦 | 无声失忆：模型自信地编造被丢掉的内容 |
+| **整段 LLM 压缩** | ❌ 每次压缩都重写摘要 → 前缀变化 | ⚠️ 有损转述，可能幻觉 | 平坦 | 昂贵、不确定，且毁掉了它本来想省的缓存 |
+| **两级索引库**（本插件） | ✅ Tier-1 摘要只追加；Tier-2 库只在撞线压库时变化 | ✅ 原始轮次留在冷账本，可随时翻页 | 低（库名 + 紧凑标签） | 需要检索纪律 —— 因此内置严格接地规则 |
 
-<!--
-  DIAGRAM SLOT 0 — KV-cache prefix comparison.
-  Intended file: docs/kv-cache-comparison.svg
-  Suggested content: prefix reuse across turn k and turn k+1 for sliding window,
-  full LLM compaction, and the two-tier index library.
-  When the file is ready, replace the placeholder line below with:
-  ![KV cache prefix comparison](docs/kv-cache-comparison.svg)
--->
-
-> **Diagram slot — KV-cache prefix comparison** · placeholder for `docs/kv-cache-comparison.svg`
+![KV Cache 前缀对比](docs/kv-cache-comparison.svg)
 
 ---
 
-## Scenario comparison — light chat, chat, development, extreme
+## 场景对比 —— 轻对话 / 对话 / 常规开发 / 极限
 
-The tables below come from an analytical model of the mechanism under one fixed
-configuration. The comparison has two dimensions: **this mechanism vs conventional LLM
-compaction** inside each workload, and **the same mechanism across the four workloads** —
-the four tables share the same rows, so reading across them shows how the operating
-regime changes.
+下面的数字来自同一固定配置下的机制分析模型。对比有两个维度：**每个情景内，本插件 vs 传统 LLM
+压缩**；以及**同一机制在四个情景之间的内部对比** —— 四张表使用完全相同的行，横向读就是跨情景对比。
 
-### Model and workloads
+### 模型与负载
 
-- Context limit **1,000,000 tokens**; tool definitions **20,000 tokens** (constant prefix),
-  **1,000 tokens** in the light-chat scenario.
-- **Light chat is one request per turn** — 100 turns = 100 requests — because it has no
-  tool-call loop. **Chat, regular development and extreme keep 100 turns × 100 steps** =
-  10,000 requests, one request per step.
-- **scheduled pre-compaction mode (`mode: freeze`), `hotWindowTurns: 5`** (window capacity
-  `2n = 10` turns; first pre-compaction batch at the end of turn 10), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
-  ≈ 1.6 KiB ≈ 0.4k tokens).
-- Per-turn content is counted as visible context tokens; assistant output stays in
-  context. Archived-output read-backs (`open_library` / `get_turn_raw` /
-  `read_archived_output`) are **transient**: visible in the turn that issued them, folded
-  to compact placeholders at the next turn's pre-step. In the per-step workloads that fold
-  is spread across the turn's 100 steps; in light chat it lands at the next turn's single
-  request. "Net" is the context growth per turn after that fold.
-- Prefix cache hit = longest common prefix with the previous request's prompt (ideal
-  prefix cache). Cost-equivalent prices cached input at 0.1× normal input and ignores
-  output pricing; failed overflowing requests are not billed; a collision checkpoint is
-  ≈ 0.4k tokens and a pre-compaction batch checkpoint ≈ 0.6k tokens.
-- Traditional **conventional LLM compaction** summarizes the history into a 5k-token
-  summary at overflow (the compaction call costs about one uncached 1M-token input plus the
-  summary output). **No-compaction full context** stops at the first overflow.
+- 上下文上限 **1,000,000 tokens**；工具定义 **20,000 tokens**（常驻前缀），轻对话情景为
+  **1,000 tokens**。
+- **轻对话按每轮一次请求建模** —— 100 轮 = 100 次请求 —— 因为它没有工具调用循环。
+  **对话、常规开发与极限仍是 100 轮 × 100 步** = 10,000 次请求，每步一次请求。
+- **轮换预备压缩（`mode: freeze`），`hotWindowTurns: 5`**（热窗口容量 `2n = 10` 轮，第 10 轮结束
+  首次预备压缩），
+  **`indexMaxChars: 200`**，工具输出保护阈值 **2 KiB**（占位约 1.6 KiB ≈ 0.4k tokens）。
+- 每轮内容按进入上下文的可见 token 计；模型输出留在上下文里。落盘读取（`open_library` /
+  `get_turn_raw` / `read_archived_output`）是**瞬态**的：在发起它的那一轮可见，到下一轮 pre-step
+  折叠成紧凑占位。按步建模的三个情景里，这次折叠均匀分散在该轮 100 步中；轻对话里则落在下一轮的
+  唯一一次请求上。「净增」是折叠后每轮的上下文增长。
+- 前缀缓存命中 = 与上一次请求 prompt 的最长公共前缀（理想前缀缓存）。等效计费按缓存命中
+  0.1× 正常输入价、忽略输出计价；被拒绝的溢出请求不计费；撞线 checkpoint ≈ 0.4k tokens，
+  预备压缩批次 checkpoint ≈ 0.6k tokens。
+- 传统**常规 LLM 压缩**在溢出时把历史压成 5k-token 摘要（摘要调用本身约消耗一次未缓存的 1M 输入
+  + 摘要输出）；**无压缩全量上下文**在第一次溢出时停住。
 
-Workloads (visible tokens per turn):
+负载（每轮可见 token）：
 
-- **Light chat** — 1k tool definitions; 1k user input + 5k tool output + 4k model output =
-  **10k** visible; net growth 10k/turn (no archived-output read-backs).
-- **Chat** — 20k tool output + 20k model output = **40k** visible; net growth 40k/turn
-  (no archived-output read-backs).
-- **Regular development** — 100k tool output + 100k model output + 100k archived-output
-  read-back = **300k** visible; net growth ~205k/turn.
-- **Extreme** — 300k tool output + 300k model output + 200k archived-output read-back =
-  **800k** visible; net growth ~605k/turn.
+- **轻对话** —— 工具定义 1k；用户输入 1k + 工具输出 5k + 模型输出 4k = **10k**；折叠后净增
+  10k/轮（无落盘读取）。
+- **对话** —— 20k 工具输出 + 20k 模型输出 = **40k**；折叠后净增 40k/轮（无落盘读取）。
+- **常规开发** —— 100k 工具输出 + 100k 模型输出 + 100k 落盘读取 = **300k**；折叠后净增 ~205k/轮。
+- **极限** —— 300k 工具输出 + 300k 模型输出 + 200k 落盘读取 = **800k**；折叠后净增 ~605k/轮。
 
-### Table 1 — Light chat (10k per turn, one request per turn, 1k tool definitions)
+### 表 1 — 轻对话（每轮 10k，每轮一次请求，工具定义 1k）
 
-| dimension | this plugin | conventional LLM compaction |
+| 对比项 | 本插件 | 传统 LLM 压缩 |
 | --- | --- | --- |
-| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **1 compaction** (turn 100) |
-| what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
-| peak / average prompt | **112k / 84k** | 992k / 496k |
-| cumulative input | **8.36M** | 50.61M |
-| uncached prefill | **1.91M** | 2.00M |
-| KV hit rate | 77.1% | **96.1%** |
-| model output | 0.40M | 0.41M (includes 5k summary) |
-| input + output | **8.76M** | 51.01M |
-| cost-equivalent (cache at 0.1×) | **2.56M** | 6.86M |
-| detail retention | lossless cold ledger, pageable per turn | details outside the summary are lost |
-| delta | input **−83.5%**, equivalent **−62.7%**, uncached −4.3%, hit −18.9 pp | — |
+| 运行路径 / 次数 | **轮换预备压缩**：第 10、15…轮末把最老 n 轮整批预备压缩 —— **18 批**；**0 撞线** | 撞 1M 即整段摘要 —— **1 次**（第 100 轮） |
+| 压缩时发生什么 | 最老 n 轮 → 不可变 Tier-1 摘要追加进 checkpoint；零 LLM；旧前缀字节不变 | 整段历史 → 5k LLM 摘要；有损；前缀重写、缓存失效 |
+| 峰值 / 平均 prompt | **112k / 84k** | 992k / 496k |
+| 累计输入 | **8.36M** | 50.61M |
+| 未命中缓存（prefill） | **1.91M** | 2.00M |
+| KV 命中率 | 77.1% | **96.1%** |
+| 模型输出 | 0.40M | 0.41M（含 5k 摘要） |
+| 输入 + 输出 | **8.76M** | 51.01M |
+| 等效计费（缓存 1 折） | **2.56M** | 6.86M |
+| 细节保留 | 无损冷账本，可按轮回读 | 摘要之外的内容丢失 |
+| 相对差 | 输入 **−83.5%**，等效 **−62.7%**，未命中 −4.3%，命中 −18.9 pp | — |
 
-No-compaction full context: overflows at turn 100 (99 requests done; 49.6M cumulative input).
+无压缩全量上下文：第 100 轮溢出（完成 99 次请求，累计输入 49.6M）。
 
-### Table 2 — Chat (40k per turn, 100 turns × 100 steps)
+### 表 2 — 对话（每轮 40k，100 轮 × 100 步）
 
-| dimension | this plugin | conventional LLM compaction |
+| 对比项 | 本插件 | 传统 LLM 压缩 |
 | --- | --- | --- |
-| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **4 compactions** |
-| what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
-| peak / average prompt | 430k / 315k | 1.00M / 501k |
-| cumulative input | **3.15B** | 5.02B |
-| uncached prefill | **7.6M** | 8.0M |
-| KV hit rate | **99.76%** | 99.84% |
-| model output | 2M | 2.02M (includes 20k summaries) |
-| input + output | **3.15B** | 5.02B |
-| cost-equivalent (cache at 0.1×) | **322M** | 509M |
-| detail retention | lossless cold ledger, pageable per turn | details outside the summary are lost |
-| delta | input **−37%**, equivalent **−37%**, hit rate flat | — |
+| 运行路径 / 次数 | **轮换预备压缩**：第 10、15…轮末把最老 n 轮整批预备压缩 —— **18 批**；**0 撞线** | 撞 1M 即整段摘要 —— **4 次** |
+| 压缩时发生什么 | 最老 n 轮 → 不可变 Tier-1 摘要追加进 checkpoint；零 LLM；旧前缀字节不变 | 整段历史 → 5k LLM 摘要；有损；前缀重写、缓存失效 |
+| 峰值 / 平均 prompt | 430k / 315k | 1.00M / 501k |
+| 累计输入 | **3.15B** | 5.02B |
+| 未命中缓存（prefill） | **7.6M** | 8.0M |
+| KV 命中率 | **99.76%** | 99.84% |
+| 模型输出 | 2M | 2.02M（含 20k 摘要） |
+| 输入 + 输出 | **3.15B** | 5.02B |
+| 等效计费（缓存 1 折） | **322M** | 509M |
+| 细节保留 | 无损冷账本，可按轮回读 | 摘要之外的内容丢失 |
+| 相对差 | 输入 **−37%**，等效 **−37%**，命中率持平 | — |
 
-No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25B cumulative input).
+无压缩全量上下文：第 25 轮第 52 步溢出（完成 2451 步，累计输入 1.25B）。
 
-### Table 3 — Regular development (300k per turn, ~205k net, 100 turns × 100 steps)
+### 表 3 — 常规开发（每轮 300k，折叠后净增 ~205k，100 轮 × 100 步）
 
-| dimension | this plugin | conventional LLM compaction |
+| 对比项 | 本插件 | 传统 LLM 压缩 |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~2.05M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, library index written by one LLM call, interrupted turn's summary kept resident → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
-| what compression does | pack: earlier summaries merge into one Tier-2 library whose index line is written by one LLM call over those summaries (deterministic digest fallback); earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
-| peak / average prompt | 1.00M / 519k | 1.00M / 509k |
-| cumulative input | 5.19B | 5.12B |
-| uncached prefill | **46.9M** | 60.1M |
-| KV hit rate | **99.10%** | 98.83% |
-| model output | 10M | 10.15M (includes 150k summaries) |
-| input + output | 5.20B | 5.13B |
-| cost-equivalent (cache at 0.1×) | **561M** | 566M |
-| detail retention | lossless cold ledger | lossy |
-| delta | input +1.4%, uncached **−22%**, hit +0.27 pp, equivalent −0.8%; 30 fewer LLM summaries | — |
+| 运行路径 / 次数 | **撞线路径**：10 轮需要 ~2.05M > 1M，轮换预备压缩来不及触发；**22 次撞线**（轮内 overflow → 采纳 partial → 早先轮次压成一个库、库索引由一次 LLM 调用生成、被中断轮次保留常驻摘要 → 替换前缀 → 重试） | 撞 1M 即整段摘要 —— **30 次** |
+| 压缩时发生什么 | 压库：早先的摘要合并成 1 个 Tier-2 库，库索引行由一次 LLM 调用基于这些摘要生成（失败回退确定性拼接）；早先的热轮变为 Tier-1，被中断轮次的 Tier-1 摘要保留常驻；冷账本无损 | 整段历史 → 5k LLM 摘要；有损；前缀重写 |
+| 峰值 / 平均 prompt | 1.00M / 519k | 1.00M / 509k |
+| 累计输入 | 5.19B | 5.12B |
+| 未命中缓存（prefill） | **46.9M** | 60.1M |
+| KV 命中率 | **99.10%** | 98.83% |
+| 模型输出 | 10M | 10.15M（含 150k 摘要） |
+| 输入 + 输出 | 5.20B | 5.13B |
+| 等效计费（缓存 1 折） | **561M** | 566M |
+| 细节保留 | 无损冷账本 | 有损 |
+| 相对差 | 输入 +1.4%，未命中 **−22%**，命中 +0.27 pp，等效 −0.8%；少 30 次 LLM 摘要 | — |
 
-No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M cumulative input).
+无压缩全量上下文：第 4 轮第 28 步溢出（完成 327 步，累计输入 166.4M）。
 
-### Table 4 — Extreme (800k per turn, ~605k net, 100 turns × 100 steps)
+### 表 4 — 极限（每轮 800k，折叠后净增 ~605k，100 轮 × 100 步）
 
-| dimension | this plugin | conventional LLM compaction |
+| 对比项 | 本插件 | 传统 LLM 压缩 |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~6.05M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, library index written by one LLM call, interrupted turn's summary kept resident → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
-| what compression does | pack: earlier summaries merge into one Tier-2 library whose index line is written by one LLM call over those summaries (deterministic digest fallback); earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
-| peak / average prompt | 999k / 523k | 997k / 509k |
-| cumulative input | 5.23B | 5.17B |
-| uncached prefill | **112.6M** | 160.3M |
-| KV hit rate | **97.85%** | 96.90% |
-| model output | 30M | 30.41M (includes 405k summaries) |
-| input + output | 5.26B | 5.20B |
-| cost-equivalent (cache at 0.1×) | **624M** | 661M |
-| detail retention | lossless cold ledger | lossy |
-| delta | input +1.2%, uncached **−30%**, hit +0.95 pp, equivalent **−5.6%**; 81 fewer LLM summaries | — |
+| 运行路径 / 次数 | **撞线路径**：10 轮需要 ~6.05M > 1M；预备压缩批次 = 0；**70 次撞线**（轮内 overflow → 采纳 partial → 早先轮次压成一个库、库索引由一次 LLM 调用生成、被中断轮次保留常驻摘要 → 替换前缀 → 重试） | 撞 1M 即整段摘要 —— **81 次** |
+| 压缩时发生什么 | 压库：早先的摘要合并成 1 个 Tier-2 库，库索引行由一次 LLM 调用基于这些摘要生成（失败回退确定性拼接）；早先的热轮变为 Tier-1，被中断轮次的 Tier-1 摘要保留常驻；冷账本无损 | 整段历史 → 5k LLM 摘要；有损；前缀重写 |
+| 峰值 / 平均 prompt | 999k / 523k | 997k / 509k |
+| 累计输入 | 5.23B | 5.17B |
+| 未命中缓存（prefill） | **112.6M** | 160.3M |
+| KV 命中率 | **97.85%** | 96.90% |
+| 模型输出 | 30M | 30.41M（含 405k 摘要） |
+| 输入 + 输出 | 5.26B | 5.20B |
+| 等效计费（缓存 1 折） | **624M** | 661M |
+| 细节保留 | 无损冷账本 | 有损 |
+| 相对差 | 输入 +1.2%，未命中 **−30%**，命中 +0.95 pp，等效 **−5.6%**；少 81 次 LLM 摘要 | — |
 
-No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M cumulative input).
+无压缩全量上下文：第 2 轮第 24 步溢出（完成 123 步，累计输入 62.5M）。
 
-### Reading both dimensions
+### 两个维度怎么看
 
-- **Vs conventional LLM compaction.** Light chat, at one request per turn, cuts cumulative
-  input by 83.5% (8.36M vs 50.61M) and cost-equivalent by 62.7% (2.56M vs 6.86M). Chat
-  cuts both by 37% (3.15B vs 5.02B; 322M vs 509M). In regular development and extreme the
-  mechanism runs on the collision path before scheduled pre-compaction can trigger; cumulative input is close
-  to LLM compaction (5.19B vs 5.12B; 5.23B vs 5.17B), but uncached prefill is 22% / 30%
-  lower, the hit rate is 0.3 / 1.0 points higher, and each collision spends only one short
-  auxiliary call to write the library index (a few hundred input tokens) instead of
-  30M / 80M summary input tokens.
-- **Why light chat's hit rate is lower.** With one request per turn, a pre-compaction batch's
-  rewrite near the front of the prompt is not amortized over 100 requests, so the hit rate
-  is 77.1% against 96.1%. In the per-step workloads the same rewrite is amortized and the
-  hit rate stays at 99.76% / 99.10% / 97.85%. Cumulative input and cost-equivalent are the
-  numbers that decide the bill.
-- **Across scenarios (same mechanism).** Scheduled pre-compaction needs `2n` turns to fit inside the window:
-  with `n = 5` that means a net growth of ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Light
-  chat (10k) and chat (40k) qualify; regular development (~205k) and extreme (~605k) do not,
-  so they run 22 / 70 collisions instead of 18 / 0 pre-compaction batches. The overflow
-  regimes sit at similar cumulative input because the "fill to ~1M, then reset" sawtooth
-  averages ≈ `C/2`; what changes across scenarios is uncached prefill (7.6M → 46.9M →
-  112.6M), hit rate (99.76% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output
-  (2M → 10M → 30M), and cost-equivalent (322M → 561M → 624M vs 509M → 566M → 661M for LLM
-  compaction).
-- **Tuning `n`:** with `hotWindowTurns: 1` (capacity 2 turns), regular development also
-  stays on the scheduled pre-compaction path in this model (0 overflows, 4.01B cumulative input, ~446M
-  cost-equivalent).
-- **Longer horizon (1,000 turns, light chat).** Still zero overflows: 139.9M cumulative
-  input and 32.0M cost-equivalent, against 511.0M and 69.1M for conventional compaction.
-- **Sensitivity:** if the read-backs cluster at the end of a turn instead of being spread
-  evenly, folding invalidates less of the previous turn (development hit 99.60%,
-  equivalent 522M; extreme 98.83%, 563M). If the read-back tokens are counted inside the
-  tool/output figures instead of added on top, development becomes 5.11B / 99.43% / 538M
-  (11 overflows) and extreme 5.11B / 98.41% / 583M (50 overflows). Real provider tokenizers
-  and prompt-cache policies will move these numbers.
+- **vs 传统 LLM 压缩。** 轻对话按每轮一次请求计算，累计输入低 83.5%（8.36M vs 50.61M），
+  等效计费低 62.7%（2.56M vs 6.86M）。对话场景两项都低 37%（3.15B vs 5.02B；
+  322M vs 509M）。常规开发与极限在轮换预备压缩触发前就已经撞线，累计输入与传统压缩接近
+  （5.19B vs 5.12B；5.23B vs 5.17B），但未命中缓存低 22% / 30%，命中率高 0.3 / 1.0
+  个百分点，且每次撞线只有一次很短的库索引辅助调用（几百输入 token），而不是 30M / 80M 的摘要输入。
+- **为什么轻对话命中率更低。** 每轮只有一次请求时，预备压缩批次对 prompt 前部的改写不再被 100 次请求
+  摊薄，所以命中率是 77.1%，传统压缩为 96.1%。按步建模的三个情景里同样的改写被摊薄，命中率保持在
+  99.76% / 99.10% / 97.85%。真正决定账单的是累计输入与等效计费。
+- **跨情景内部对比。** 轮换预备压缩需要 `2n` 轮装得下：`n = 5` 时每轮净增要 ≲ 98k tokens
+  （`2n × 每轮 ≤ C − D`）。轻对话（10k）与对话（40k）满足；常规开发（~205k）和极限（~605k）
+  不满足，因此走 22 / 70 次撞线，而不是 18 / 0 次预备压缩。溢出区累计输入接近是因为
+  「涨到 ~1M 再清零」的锯齿平均 ≈ `C/2`；跨情景变化的是未命中缓存（7.6M → 46.9M → 112.6M）、
+  命中率（99.76% → 99.10% → 97.85%）、撞线次数（0 → 22 → 70）、模型输出（2M → 10M → 30M）
+  和等效计费（322M → 561M → 624M，传统压缩为 509M → 566M → 661M）。
+- **调小 `n`：** `hotWindowTurns: 1`（容量 2 轮）时，常规开发在本模型中也能走轮换预备压缩（0 撞线，
+  累计输入 4.01B，等效计费约 446M）。
+- **更长的时间跨度（轻对话 1000 轮）。** 仍然零撞线：累计输入 139.9M、等效计费 32.0M，
+  传统压缩为 511.0M / 69.1M。
+- **敏感度：** 若落盘读取集中在轮末而非均匀分散，折叠对上一轮前缀的破坏更小（常规开发命中
+  99.60%、等效 522M；极限 98.83%、563M）。若落盘读取已包含在工具/输出数字内而不是额外叠加，
+  常规开发变为 5.11B / 99.43% / 538M（11 次撞线），极限变为 5.11B / 98.41% / 583M（50 次撞线）。
+  真实 provider 的 tokenizer 与前缀缓存策略会让实际数字有所偏移。
 
 ---
 
-## How it works
+## 工作原理
 
-<!--
-  DIAGRAM SLOT 1 — context structure diagram.
-  Intended file: docs/context-structure.svg
-  Suggested content: one request's model-visible stack (system + tools; byte-locked
-  checkpoint with library index, Tier-1 summaries, static note; verbatim hot window)
-  plus the lossless cold ledger on disk and ephemeral read-back arrows.
-  When the file is ready, replace the placeholder line below with:
-  ![Context structure](docs/context-structure.svg)
--->
+![上下文结构图](docs/context-structure.svg)
 
-> **Diagram slot 1 — Context structure** · placeholder for `docs/context-structure.svg`
+![流程图](docs/flow.svg)
 
-<!--
-  DIAGRAM SLOT 2 — lifecycle flow diagram.
-  Intended file: docs/flow.svg
-  Suggested content: step loop (pre-step fold + flush → model → tools + output guard →
-  turn end), window rotation at turn 2n (append-only pre-compaction), and the overflow collision
-  path (adopt → earlier turns packed into one library, interrupted turn's summary kept
-  resident → replace prefix → retry).
-  When the file is ready, replace the placeholder line below with:
-  ![Lifecycle flow](docs/flow.svg)
--->
+### 两级目录（严禁搞反）
 
-> **Diagram slot 2 — Lifecycle flow** · placeholder for `docs/flow.svg`
+- **一级 Tier-1 —— 不可变单轮摘要。** 每轮由主模型在回复末尾通过 `<turn_index>` 标签自写
+  （缺失时走确定性兜底提取器；溢出时被恢复的未结束轮次，其兜底摘要末尾带
+  `(turn was interrupted before it finished)` 标记）。摘要的**第一个 token
+  由代码硬写**，不是模型写的：本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是
+  `[回读: Turn 3, Turn 12]`。缺少模型摘要的轮次（被中断、取消或截断）在仍处于热窗口期间只把
+  确定性兜底当占位：在下轮第一步或撞线压库把它冻结之前，先由一次辅助调用
+  （`index-context-turn-backfill`）基于有界的原始轮次摘录补写摘要并替换待定兜底，代码硬写的
+  回读锚点与中断标记在 `indexMaxChars` 预算内保持完整（调用失败或无可用路由时保留兜底）。
+  一旦进入常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
+- **二级 Tier-2 —— 库（无上级目录）。** 一个带库索引的 Tier-1 区间编组：所有成员摘要原文无损保留，
+  库的索引行在压库时由一次辅助模型调用基于成员摘要生成（失败时回退为按回读次数排序的确定性拼接）。
+  库只能**同级合并**，上面没有目录。常驻前缀里显示的就是库行：`lib_1-8 · turns 1-8 · <库索引>`。
 
-### The two tiers (never inverted)
+### 字节锁定前缀排布（摘要之前没有任何动态字段）
 
-- **Tier-1 — immutable single-turn summary.** Written once per turn from the model's
-  `<turn_index>` block (fallback: a deterministic extractor; an unfinished turn recovered
-  without a `turn/end` gets a fallback summary ending in
-  `(turn was interrupted before it finished)`). The **first token** of a summary is written by code, not
-  the model: when this turn read back older turns through `get_turn_raw`, the summary
-  starts with `[回读: Turn 3, Turn 12]`. A missing model summary (an interrupted, aborted,
-  or cut-off turn) is only provisional while the turn is still in the hot window: before
-  the next turn's first step or a collision pack can freeze it, one auxiliary call
-  (`index-context-turn-backfill`) writes the missing summary from a bounded raw excerpt
-  and replaces the pending fallback, keeping the code-authored anchor and interrupted
-  marker whole inside `indexMaxChars` (a failed or unavailable call keeps the fallback).
-  Once it enters the resident prefix a Tier-1 summary is never edited, reworded,
-  reordered, or annotated with a changing score.
-- **Tier-2 — library (no parent).** A named grouping of a contiguous Tier-1 range: every member
-  summary is kept verbatim, and the library index line is written at pack time by one
-  auxiliary model call over those member summaries (fallback: a deterministic concatenation
-  of the highest-recall summaries). Libraries only merge **sideways** — there is
-  no directory above them. A library line is what stays resident in the prefix:
-  `lib_1-8 · turns 1-8 · <library index>`.
-
-### Byte-locked prefix layout (no dynamic field before a summary)
-
-The resident checkpoint has one fixed order. Nothing before the summaries may vary:
+常驻 checkpoint 的固定顺序，摘要之前的任何内容都不随轮次变化：
 
 ```
 <index_context_checkpoint>
-<library_index>            ← Tier-2 libraries (changed only by a collision pack)
+<library_index>            ← Tier-2 库（仅撞线压库时才变化）
 …
 </library_index>
-<immutable_turn_summaries> ← Tier-1 summaries, ascending turn_id, append-only
+<immutable_turn_summaries> ← Tier-1 摘要，按 turn_id 升序，严格只追加
 <turn_summary turn="1">…</turn_summary>
 …
 </immutable_turn_summaries>
-<library_note>             ← static guidance, never varies
+<library_note>             ← 固定指引文本，永不变化
 </library_note>
 </index_context_checkpoint>
 ```
 
-There is **no** `archived turns: N`, no `range`, no `updated_at`, and no `[weight N]`
-anywhere in the prefix. The consequence is a hard invariant the suite locks by test:
-within a pre-compaction run, the immutable region of batch `k + 1` **starts byte-for-byte with
-batch `k`** (`nextPrefix.startsWith(prevPrefix) === true`).
+前缀里**没有** `archived turns: N`、没有 `range`、没有 `updated_at`、没有 `[weight N]`。
+由此得到一条测试锁死的硬不变式：在一次预备压缩运行内，第 `k + 1` 批的不可变区**逐字节以第 `k` 批
+开头**（`nextPrefix.startsWith(prevPrefix) === true`）。
 
-### Mechanical emergence — recall counts never pollute the prefix
+### 机械涌现权重 —— 回读计数永不污染前缀
 
-The plugin deliberately has **no weight decay** and **no background re-sorting**:
+插件**刻意不做权重衰减，也不做平时重排**：
 
-1. **Write-time anchor.** A new Tier-1 summary begins with the code-authored
-   `[回读: Turn X, …]` naming the turns this turn read back.
-2. **Silent disk counter.** An actual read-back of one turn in the cold ledger (`get_turn_raw`)
-   increments only that turn's `recall_count` on disk. Expanding a library is a directory
-   lookup and does not bump any single turn's counter. No old summary is rewritten; no
-   score is ever printed in the resident prefix.
-3. **Collision-time only.** A library pack happens only on a collision (context overflow
-   or `/compact`): every Tier-1 summary stays verbatim and is merged sideways into **one**
-   library; one auxiliary model call writes the library index line from those summaries
-   (falling back to the highest-recall digest when no route is available or the call fails),
-   and the counters are snapshotted as ignorable pack metadata (`[库内回读权重: …]`).
-   Recall also orders tool output (`open_library` lists the most recalled first).
+1. **写入时硬锚点。** 新的一级摘要以代码硬写的 `[回读: Turn X, …]` 开头，指明本轮回读过哪些历史轮次。
+2. **后台静默计数。** 实际回读冷账本中某一轮（`get_turn_raw`）时，**只**在其磁盘元数据上累加
+   `recall_count`。展开库只是目录查询，不会抬高任何单轮的计数。绝不回写旧摘要，绝不在常驻前缀里打印权重。
+3. **只在撞线压库时生效。** 压库只在撞线（上下文溢出或 `/compact`）时发生：所有一级摘要原文保留，
+   同级合并成**一个**二级库；库的索引行由一次辅助模型调用基于成员摘要生成（无可用路由或调用失败时
+   回退为按 `recall_count` 排序的确定性拼接），同时把这些计数作为可忽略的 pack 元数据
+   （`[库内回读权重: …]`）写入日志快照。回读计数同样用于工具输出的排序（`open_library` 按回读次数
+   从高到低列出）。
 
-### Window rotation
+### 窗口轮换
 
-- **Scheduled pre-compaction (`mode: 'freeze'`, the default).** The hot window holds up
-  to **`2n`** verbatim turns (`n = hotWindowTurns`). Below that only appends; when turn
-  `2n` completes, the oldest `n` turns are **pre-compacted** into Tier-1 summaries in one
-  batch and the newest `n` stay hot. Every `n` turns after that (`3n`, `4n`, …) pre-compacts
-  the next batch of `n`. This is the rotation that gives the mode its name: it rotates
-  which verbatim turns are *scheduled* to be pre-compacted next, and the batch is exactly
-  those full turns. The prefix therefore changes only once per `n` turns — that is what
-  keeps a prefix cache warm. Scheduled batches are reached only if `2n` turns fit inside the
-  window before any overflow; otherwise the collision path below is what runs (see the
-  scenario comparison).
-- **`rolling`.** The oldest turn is archived every turn, keeping the window flat. Cheaper
-  on tokens, but the prefix changes every turn — this necessarily causes a big drop in
-  KV cache hit rate.
+- **轮换预备压缩（`mode: 'freeze'`，默认）。** 热窗口原文区容量上限严格为 **`2n`** 轮
+  （`n = hotWindowTurns`）。未满时只追加不改前缀；第 `2n` 轮跑完后，把最老的 `n` 轮整批
+  **预备压缩**为一级摘要，最新 `n` 轮保持原文。此后每过 `n` 轮（`3n`、`4n` …）再预备压缩下一批
+  `n` 轮。这就是模式名字的来历：轮换的是「下一批要被预备压缩」的那几轮全量轮次，而每一批正好是
+  这些完整轮次。前缀因此每 `n` 轮才变化一次 —— 这正是前缀 KV Cache 想要的。只有在任何溢出发生
+  之前 `2n` 轮能放进窗口时，预备压缩批次才会真正执行；否则走下面的撞线路径（见场景对比）。
+- **`rolling`。** 每轮归档最旧一轮，窗口保持恒定。更省 Token，但前缀每轮都变 ——
+  **必定导致 KV Cache 命中率大幅下降**。
 
-### Collision fallback ("撞线兜底")
+### 撞线兜底
 
-There is **no percentage-based proactive pressure compaction**. Only a provider
-`CONTEXT_WINDOW_EXCEEDED` or an explicit `/compact` triggers a collision:
+**没有任何百分比主动压力压缩。** 只有 provider 报 `CONTEXT_WINDOW_EXCEEDED` 或用户显式 `/compact`
+才触发撞线：
 
-0. **Adopt everything still in the context first.** Every turn present in the log but
-   never ingested — an interrupted turn that never emitted `turn/end`, or a turn recorded
-   before the plugin mounted — is rebuilt and adopted, so the replacement checkpoint
-   cannot silently destroy it. An unfinished turn that opened but recorded nothing is skipped; a
-   recovered turn is flagged `partial` and its fallback summary ends with
-   `(turn was interrupted before it finished)`.
-1. **Pack (earlier turns).** Every earlier Tier-1 summary, together with any existing
-   Tier-2 library, is merged sideways into **one** library; the library index line is
-   written by one auxiliary model call over those member summaries (fallback: ranked by the
-   disk `recall_count` counters), and no Tier-1 summary text is rewritten by an LLM.
-   The interrupted open turn's summary is **not** folded into this library.
-2. **Raw → index.** Earlier hot turns still injected are pre-compacted into Tier-1
-   summaries and folded into that library. The interrupted open turn is pre-compacted too, but its Tier-1
-   summary stays **resident** in the checkpoint's `<immutable_turn_summaries>` (its fallback
-   summary carries `(turn was interrupted before it finished)`), so the retried request can
-   continue that turn. Missing summaries among the adopted and hot turns are backfilled by
-   one auxiliary call each before the pack freezes them (fallback stays if that call fails).
-   If there is no open turn (or `/compact` runs on an idle session), the
-   checkpoint is library-only, as before.
-3. **Replacement.** Every earlier checkpoint node plus the archived turn nodes (the whole
-   archived surface prefix, including the interrupted turn's raw nodes) are replaced by
-   **one** merged checkpoint carrying the library block and, when present, the resident
-   interrupted-turn summary. A scheduled pre-compaction batch still never rewrites an earlier
-   checkpoint — only a collision folds stale nodes away, so `open_library` never sees a
-   merged-away library id. The interrupted turn's raw record stays in the cold ledger and is
-   pageable with `get_turn_raw`.
-4. **Retry.** On provider overflow the agent is told to retry.
-5. **Unfinished turn at overflow.** An unfinished turn still open when the overflow is
-   reported is covered by steps 0–3: it is adopted as `partial`, pre-compacted into a Tier-1
-   summary (its fallback summary carries `(turn was interrupted before it finished)`), and
-   kept resident in the checkpoint while earlier turns go into the library.
+0. **先把还在上下文里的内容全部入库。** 日志里存在但引擎从未 ingest 的轮次 —— 从未发出 `turn/end`
+   的中断轮次，或插件挂载前就结束的轮次 —— 会先被重建并采纳，保证替换 checkpoint 不会悄悄毁掉它。
+   只打开了 `turn/start` 却没记录内容的空轮次会跳过；被恢复的轮次标记 `partial`，兜底摘要末尾写明
+   `(turn was interrupted before it finished)`。
+1. **压库（更早的轮次）。** 之前的所有一级摘要（若存在旧二级库则**同级合并**）全部合并成
+   **一个**二级库；库的索引行由一次辅助模型调用基于这些成员摘要生成（失败时回退为按磁盘
+   `recall_count` 排序的确定性拼接），Tier-1 摘要原文不再经过 LLM 改写。被中断开放轮次的
+   摘要**不**折进这个库。
+2. **原文转索引。** 更早的热窗口轮次预备压缩为一级摘要，折叠进该库。被中断的开放轮次同样
+   预备压缩，
+   但它的 Tier-1 摘要**保留常驻**在 checkpoint 的 `<immutable_turn_summaries>` 中（其兜底摘要带
+   `(turn was interrupted before it finished)`），让重试后的请求能接着完成这一轮。采纳的轮次与
+   热窗口轮次里缺失的摘要会在压库冻结前逐个由一次辅助调用补写（调用失败则保留兜底）。没有开放轮次
+   （或会话空闲时执行 `/compact`）时，checkpoint 与以前一样只携带库区。
+3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 已归档轮次的节点，包括被中断轮次的
+   原文节点）被替换为**一个**合并后的 checkpoint，携带库区以及（若存在）常驻的被中断轮次摘要。
+   常规预备压缩批次仍然永不重写旧 checkpoint —— 只有撞线才会把过期节点折叠掉，因此 `open_library`
+   不会遇到已被合并掉的库 id。被中断轮次的原始记录仍在冷账本里，可用 `get_turn_raw` 翻页读取。
+4. **重试。** 因 provider 溢出触发时，让代理重试。
+5. **溢出时的未结束轮次。** 报溢出时仍未结束的开放轮次由第 0–3 步覆盖：以 `partial` 采纳、
+   预备压缩成一级摘要（其兜底摘要带 `(turn was interrupted before it finished)`），其余常驻在
+   checkpoint 里，更早的轮次则进入库中，然后再重试。
 
-### Tool-output guard and ephemeral read-back
+### 工具输出保护与瞬态回读
 
-- **Guard.** The `tools/post-execute` waterfall archives any non-retrieval tool output over
-  **2 KiB** and returns a compact placeholder with head/tail previews (≈ 1.6 KiB). The
-  complete output is stored verbatim on disk; the model pages it back with
-  `read_archived_output` when needed. Built-in retrieval tools are exempt from the guard
-  to avoid recursive archiving.
-- **Ephemeral read-back.** Results of `open_library`, `get_turn_raw`, and
-  `read_archived_output` are kept in full for the current turn's continuous reasoning.
-  At the next turn's `agent/pre-step` they are replaced with compact placeholders while
-  preserving `tool_call` pairing; the raw records stay in the append-only log.
-  `get_turn_raw` is the only call that increments `recall_count`; `open_library` does not.
-- **Cache effect.** Folding is a surface replacement, so it invalidates the prefix cache
-  from the first folded result onward (the tail of the previous turn). Everything before
-  that — the system prompt, tool definitions, and earlier checkpoint bytes — stays cached.
+- **输出保护。** `tools/post-execute` waterfall 把超过 **2 KiB** 的非检索工具输出写入磁盘，并返回
+  带首尾预览的紧凑占位（约 1.6 KiB）；完整输出逐字节保存在磁盘上，模型需要时通过
+  `read_archived_output` 分页回读。内置检索工具豁免该保护，避免递归归档。
+- **瞬态回读。** `open_library`、`get_turn_raw`、`read_archived_output` 的结果在本轮连续推理期间
+  完整保留；到下一轮 `agent/pre-step` 时通过 `SurfaceOp` 替换成紧凑占位，同时保持 `tool_call`
+  配对；原始记录留在 append-only 日志中。只有 `get_turn_raw` 会累加 `recall_count`，
+  `open_library` 不会。
+- **缓存影响。** 折叠是一次表面前缀替换，因此从第一个被折叠的结果开始（上一轮的尾部）前缀缓存失效；
+  之前的内容 —— 系统提示、工具定义、更早的 checkpoint 字节 —— 仍然命中缓存。
 
 ---
 
-## Install
+## 安装
 
 ```bash
-# from GitHub — the default branch (For-DSH) is this plugin
+# 从 GitHub 安装 —— 仓库默认分支（For-DSH）就是本插件
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism
 
-# an explicit branch ref also works
+# 显式指定分支也可以
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
-# from a local checkout (development)
+# 本地检出（开发用）
 dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ```
 
-The package declares `dsh.bundle.patch` (with `dsh.manifestVersion: 1` and
-`engines.dsh`), so `dsh plugin add` registers it as a profile bundle automatically. Its patch layer (`cordis.patch.yml`) does two things:
+包内声明了 `dsh.bundle.patch`（连同 `dsh.manifestVersion: 1` 与 `engines.dsh`），因此
+`dsh plugin add` 会自动把它登记为 profile bundle。
+它的 patch 层（`cordis.patch.yml`）做两件事：
 
 ```yaml
 - id: compaction-basic
-  disabled: true          # the stock destructive compaction backend
+  disabled: true          # 停用官方破坏性压缩后端
 
 - insert:
     - id: index-context
       name: dsh-plugin-index-context
 ```
 
-The stock `/compact` command keeps working — it calls `ctx.compaction.compactNow()`,
-which this plugin provides.
+官方 `/compact` 命令照常可用 —— 它调用 `ctx.compaction.compactNow()`，而该服务由本插件提供。
 
-> **Git installs need one extra step.** A `github:` install builds from source through the
-> package's `prepare` script, and pnpm blocks build scripts until you allow them. If
-> `dsh plugin add` fails, copy the exact package key pnpm printed into
-> `allowBuilds` in `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml`, then re-run the command. `link:`
-> installs of a checkout you already built (`pnpm install && pnpm build`) need nothing extra. The repository's default branch is `For-DSH` (this plugin); the `main` branch carries the host-agnostic engine and adapter instead, so a `github:` install of `main` would find no `dsh.bundle` and activate nothing. At runtime the plugin also needs `@deepseek-ai/dsh-session-store` and `@deepseek-ai/dsh-commands`, which ship with dsh; both are declared as peer dependencies.
+> **从 git 安装要多一步。** `github:` 安装会通过包的 `prepare` 脚本从源码构建，而 pnpm 默认阻止
+> 构建脚本。若 `dsh plugin add` 失败，把 pnpm 打印的精确包名加到
+> `$DSH_HOME/profiles/<name>/pnpm-workspace.yaml` 的 `allowBuilds` 下，再重跑命令。若是
+> `link:` 安装一个你已经构建过的检出（`pnpm install && pnpm build`），则无需额外步骤。仓库默认分支就是 `For-DSH`（本插件）；`main` 分支是通用引擎与适配层，不包含 `dsh.bundle` 入口，从 `main` 安装不会激活任何东西。插件运行时还依赖随 dsh 发布的 `@deepseek-ai/dsh-session-store` 与 `@deepseek-ai/dsh-commands`，二者已声明在 `peerDependencies` 中，由 dsh profile 提供。
 
-### Manual wiring (if you compose profiles by hand)
+### 手工接线（不使用 bundle 机制时）
 
 ```json
 {
@@ -442,7 +344,7 @@ which this plugin provides.
 }
 ```
 
-…or put the equivalent rows in your profile's `cordis.patch.yml`:
+或直接写进 profile 自己的 `cordis.patch.yml`：
 
 ```yaml
 - id: compaction-basic
@@ -458,161 +360,141 @@ which this plugin provides.
         strictGrounding: true
 ```
 
-> Your profile's own `cordis.patch.yml` is applied **after** bundle layers. If it
-> re-enables `compaction-basic`, both backends will fight over `ctx.compaction` — remove
-> that row.
+> profile 自己的 `cordis.patch.yml` 在 bundle 层**之后**应用。若它重新启用了 `compaction-basic`，
+> 两个后端会争抢 `ctx.compaction` —— 请删掉那一行。
 
-### Verify it is live
+### 验证已生效
 
-1. Start the profile and run a few turns.
-2. `/compact` should fold the history into one `<index_context_checkpoint>` block carrying
-   a `<library_index>` line, instead of an LLM-written summary.
-3. Ask about a detail from an old turn: the agent should call `open_library` /
-   `get_turn_raw` rather than guess.
-4. The tools `open_library`, `get_turn_raw`, and `read_archived_output` should appear in
-   the tool list.
+1. 启动 profile，让代理跑几轮对话；
+2. `/compact` 应把历史折叠成一个带 `<library_index>` 行的 `<index_context_checkpoint>` 块，而不是
+   LLM 撰写的摘要；
+3. 追问一个旧轮次里的细节：代理应调用 `open_library` / `get_turn_raw`，而不是猜；
+4. 工具列表里应出现 `open_library`、`get_turn_raw`、`read_archived_output`。
 
 ---
 
-## Configuration
+## 配置项
 
-| key | type | default | meaning |
+| 配置 | 类型 | 默认值 | 含义 |
 | --- | --- | --- | --- |
-| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` is **scheduled pre-compaction**: the prefix stays byte-stable because the oldest `n` turns are pre-compacted in one batch when turn `2n` completes (then every `n` turns); `rolling` slides every turn (big drop in cache hits) |
-| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in scheduled pre-compaction mode the window holds `2n` turns and pre-compacts the oldest `n` at the end of turn `2n` (then every `n` turns) |
-| `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary and for the Tier-2 library index line |
-| `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
-| `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
-| `librarySummaryProvider` | string | unset | provider for the auxiliary call that writes the Tier-2 library index at pack time; empty follows the session's current routed provider (last routed request, then agent options); overrides independently of `librarySummaryModel` |
-| `librarySummaryModel` | string | unset | model id for the same Tier-2 library index call; empty follows the session's current routed model (last routed request, then agent options); overrides independently of `librarySummaryProvider` |
+| `mode` | `freeze` \| `rolling` | `freeze` | `freeze` 即**轮换预备压缩**：第 `2n` 轮跑完时把前 `n` 轮整批预备压缩（之后每 `n` 轮一批），因此前缀字节稳定；`rolling` 逐轮滑动（缓存命中率必定大幅下降） |
+| `hotWindowTurns` | 整数 ≥ 1 | `4` | 保留原文的热窗口大小 `n`；轮换预备压缩模式下窗口上限 `2n` 轮，第 `2n` 轮跑完时一次性预备压缩最老 `n` 轮（之后每 `n` 轮一批） |
+| `indexMaxChars` | 整数 ≥ 16 | `200` | 单条不可变 Tier-1 摘要与 Tier-2 库索引行的硬字符上限 |
+| `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
+| `maxSessions` | 整数 ≥ 1 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
+| `librarySummaryProvider` | 字符串 | 未设置 | 压库时写入 Tier-2 库索引的那次辅助模型调用所用的 provider；留空跟随会话当前路由的 provider（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryModel` 相互独立覆盖 |
+| `librarySummaryModel` | 字符串 | 未设置 | 同一次 Tier-2 库索引调用所用的模型 id；留空跟随会话当前路由的模型（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryProvider` 相互独立覆盖 |
 
-Internal constant (not exposed in plugin Config): DSH compatibility tool-output archive
-threshold **2 KiB** (the engine option `toolOutputMaxBytes` still accepts overrides).
+内部常量（不在插件 Config 中暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**（引擎选项
+`toolOutputMaxBytes` 仍可覆盖）。
 
-### Configuring in the dsh UI
+### 在 dsh 界面中配置
 
-In the dsh web/desktop UI, open the **Plugins** page and select `dsh-plugin-index-context`.
-The configuration form edits all seven fields (`mode`, `hotWindowTurns`, `indexMaxChars`,
-`strictGrounding`, `maxSessions`, `librarySummaryProvider`, `librarySummaryModel`) and saves
-them to the profile patch (Host settings service, namespace `index-context`). Only **Save**
-writes — leaving the page discards staged edits; **Reset** restores the inherited/schema
-default. All Config fields are volatile, so saved edits take effect live on the running plugin
-without restarting the session or reloading the plugin; the system prompt, hot window, index
-character limit and library-summary model all read the current values. Editing the profile's
-`cordis.patch.yml` by hand still works.
+在 dsh web/desktop 界面打开 **插件** 页并进入 `dsh-plugin-index-context`。配置表单可编辑
+全部七个字段（`mode`、`hotWindowTurns`、`indexMaxChars`、`strictGrounding`、`maxSessions`、
+`librarySummaryProvider`、`librarySummaryModel`），保存后写入 profile patch（Host settings 服务，
+命名空间 `index-context`）。只有点**保存**才会写入 —— 离开页面会丢弃未保存的修改；**重置**恢复
+继承值 / schema 默认值。Config 字段均为 volatile，保存后立即在运行中的插件上生效，无需重启会话
+或重新加载插件；系统提示文本、热窗口、索引字符上限与库摘要模型都读取当前值。手工编辑 profile
+的 `cordis.patch.yml` 仍然有效。
 
-### The 索引库 view
+### 索引库视图
 
-In a conversation, open the **索引库** tab. Left: the context-composition ring, occupancy,
-and live stats. Right: the index tree — each Tier-2 library with its `索引全文` and folded
-`轮索引`, plus the resident `轮索引` and `热窗口` at the same level. Expand a library or a
-turn to read its index full text, the loaded turn context, and archived tool outputs in
-fixed-height scrollable panes.
+在对话中打开 **索引库** 标签页。左侧是上下文组成圆环、占用率与实时统计；右侧是索引树 ——
+每个二级库带着 `索引全文` 与折进去的 `轮索引`，同级还有常驻 `轮索引` 与 `热窗口`。展开库或
+轮次，可在固定高度、可滚动的窗口里查看索引全文、按需加载的上下文与落盘工具输出。
 
-![Index-library view (illustrative data)](docs/context-view.png)
+![索引库视图（示意数据）](docs/context-view.png)
 
 ---
 
-## Model-facing tools
+## 模型可见的工具
 
-| tool | arguments | what it does |
+| 工具 | 参数 | 作用 |
 | --- | --- | --- |
-| `open_library` | `library_id` (required) | expand one Tier-2 library into its Tier-1 turn summaries, ordered by recall count |
-| `get_turn_raw` | `turn_id` (required), `offset?` (continuation line from the previous page) | read the lossless cold-ledger raw record of one turn; bumps its disk `recall_count` |
-| `read_archived_output` | `archive_id` (required), optional `offset` / `limit` / `keyword` | **DSH compatibility layer** — page through an oversized tool output truncated to disk |
+| `open_library` | `library_id`（必填） | 展开指定 Tier-2 库内的全部 Tier-1 单轮摘要，按回读次数从高到低排序 |
+| `get_turn_raw` | `turn_id`（必填）、`offset?`（上一页打印的续读行号） | 读取某一轮的冷账本原始记录；并累加该轮磁盘上的 `recall_count` |
+| `read_archived_output` | `archive_id`（必填），可选 `offset` / `limit` / `keyword` | **DSH 兼容保护层** —— 分页读取已落盘的巨型工具输出 |
 
-The two resident tools keep the minimal v1.0.0 schema: one required id each.
-`get_turn_raw` also accepts the optional `offset` continuation line; its per-page line
-limit stays an internal safety bound (120 lines, max 300). `read_archived_output` exposes
-`offset` / `limit` / `keyword` (limit capped at 300).
+两个常驻工具严格对齐 v1.0.0 极简 Schema：各只有一个必填 id。`get_turn_raw` 额外接受可选的
+`offset` 续读行号，其单页行数上限仍是内部安全值（120 行，最大 300）；
+`read_archived_output` 暴露 `offset` / `limit` / `keyword`（`limit` 上限 300）。
 
-**Transient read-back protocol.** A transient read result is kept in full for the current
-turn's continuous reasoning (cache-friendly, no amnesia); on the next turn its body is
-stripped to a minimal placeholder through a `SurfaceOp` replacement, preserving
-`tool_call` pairing — while the original stays in the append-only raw log.
+**瞬态退场协议。** 瞬态读取结果在本轮连续推理期间完整保留（保缓存、不失忆）；跨轮时通过一次
+`SurfaceOp` 替换把正文剥离为极简占位并维持 `tool_call` 配对，原始内容仍在 append-only 日志中。
 
-### System prompt
+### 系统提示
 
-Two sections are injected (`strictGrounding` controls the first):
+注入两段（`strictGrounding` 控制第一段）：
 
-1. **Strict Grounding Rule** — do not guess forgotten code, paths, flags, parameters,
-   errors or outputs; expand the resident library or read the raw turn instead; say "not
-   recorded" rather than inventing.
-2. **Turn Index Contract** — at the very end of every reply, emit exactly one
-   `<turn_index>…</turn_index>` block (≤ `indexMaxChars` characters) with the topic, the
-   key changes/conclusions, and hard anchors (file paths, core function/class names,
-   error codes, final conclusion). This block becomes the Tier-1 summary once the turn
-   leaves the hot window.
+1. **Strict Grounding Rule** —— 不得猜测被遗忘的代码、路径、参数、命令、错误或输出；改用常驻
+   库展开或读取原文；记录不存在就直说「没有记录」，不许编造。
+2. **Turn Index Contract** —— 每次回复的**最末尾**必须输出且仅输出一个
+   `<turn_index>…</turn_index>` 块（≤ `indexMaxChars` 字符），写明本轮主题、关键改动/结论，以及硬锚点
+   （文件路径、核心函数/类名、报错码、最终结论）。该块是这一轮离开热窗口后的 Tier-1 摘要。
 
-The tags are hidden from model-visible history by a plugin-owned message projection — the
-append-only log is never edited.
+这些标签由插件自有的 message projection 从模型可见历史中隐藏，append-only 原日志不会被修改。
 
 ---
 
-## Where data lives
+## 数据落盘位置
 
 ```
-$DSH_HOME/plugins/index-context/archive/        # or ~/.dsh/plugins/index-context/archive/
-├── .index/<archive_id>.json                    # metadata for archived tool outputs
+$DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-context/archive/
+├── .index/<archive_id>.json                    # 落盘工具输出的元数据
 └── <session-segment>/
-    ├── <archive_id>.txt                        # verbatim archived tool output
-    └── index-session.json                      # engine state snapshot (summaries, pending/backfilled summaries, libraries, recall_count)
+    ├── <archive_id>.txt                        # 原始工具输出（逐字节保留）
+    └── index-session.json                      # 引擎状态快照（摘要、待定/补写摘要、库、recall_count）
 ```
 
-The snapshot is written with a 50 ms debounce and flushed on unload; on re-mount the
-engine restores it lazily, so a restart never re-ingests a turn or loses a recall count.
-Snapshots are compact JSON (no redundant `transcript` or re-derivable `frozenTag`); pending
-summaries are persisted too, so a model-written backfill survives a reload before the turn
-freezes. At most
-`maxSessions` session states stay in memory; the oldest is evicted to disk first, and a
-disposed session (`session/disposed`) is flushed and dropped from memory as well. Writes for
-the same session file are serialized and use a unique temp name; `readSessionSnapshot` waits
-for an in-flight write, and plugin unload awaits all queued writes.
+快照以 50 ms 去抖写入，并在卸载时 flush；重新挂载时惰性恢复，因此重启既不会重复 ingest 同一轮，
+也不会丢回读计数。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）；待定摘要
+也会一并持久化，因此轮次冻结前的模型补写摘要在重载后仍保留。内存中最多
+保留 `maxSessions` 个会话状态，超出时淘汰最老的会话并先写盘；会话销毁（`session/disposed`）
+时也会写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
+`readSessionSnapshot` 会等待在途写入，插件卸载时会等待所有排队写入完成。
 
 ---
 
-## Development
+## 开发
 
 ```bash
 pnpm install
-pnpm typecheck   # tsc --noEmit over src + tests
+pnpm typecheck   # 对 src + tests 跑 tsc --noEmit
 pnpm test        # vitest run
-pnpm build       # tsc -p tsconfig.build.json  → lib/
+pnpm build       # tsc -p tsconfig.build.json → lib/
 ```
 
-CI (`.github/workflows/ci.yml`) runs typecheck, the full test suite, the build, and a
-smoke import of the built entry on Node 22 and 24.
+CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量测试、构建，并对构建产物做
+一次冒烟 import。
 
-| file | invariant |
+| 文件 | 守住的性质 |
 | --- | --- |
-| `tests/kv-cache.test.ts` | immutable region of batch `k + 1` **starts byte-for-byte with batch `k`**; `2n` pre-compaction boundary; no `[weight`/dynamic field in the prefix |
-| `tests/weights.test.ts` | `get_turn_raw` bumps disk `recall_count` only; `[回读: Turn N]` anchor; `open_library` ranks by recall without bumping counters; `[库内回读权重: …]` pack metadata snapshot |
-| `tests/overflow.test.ts` | no 80 % proactive compaction; collision packs earlier turns into one library (old libraries merge sideways) and keeps the interrupted turn's summary resident; interrupted/missed turns indexed first; zero loss |
-| `tests/transient.test.ts` | read-back results fold on the next turn; tool outputs over 2 KiB go to disk |
-| `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence (session disposal, serialized writes), minimal tool schema |
-| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, options validation |
-| `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
-| `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback, backfill composition |
-| `tests/turn-backfill.test.ts` | missing Tier-1 summaries backfilled at the next turn's first step and before collision packs; frozen summaries untouched; failures keep the fallback |
-| `tests/tools-and-index.test.ts` | `<turn_index>` parsing and projection hiding; 2 KiB archive with `read_archived_output` paging; `get_turn_raw` error paths |
+| `tests/kv-cache.test.ts` | 第 `k + 1` 批不可变区**逐字节以第 `k` 批开头**；`2n` 预备压缩边界；前缀中无 `[weight`/动态字段 |
+| `tests/weights.test.ts` | `get_turn_raw` 只涨磁盘 `recall_count`；`[回读: Turn N]` 锚点；`open_library` 按回读排序且不抬高计数；`[库内回读权重: …]` pack 元数据快照 |
+| `tests/overflow.test.ts` | 无 80% 主动压缩；撞线把早先轮次压成一个库（旧库同级合并）并保留被中断轮次的常驻摘要；中断/漏采轮次先入库；零丢失 |
+| `tests/transient.test.ts` | 回读结果下一轮折叠；超 2 KiB 工具输出落盘 |
+| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、极简工具 Schema |
+| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验 |
+| `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
+| `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底、补写摘要合成 |
+| `tests/turn-backfill.test.ts` | 缺失的一级摘要在下轮第一步与撞线压库前先补写；已冻结摘要不改写；失败保留兜底 |
+| `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；2 KiB 归档与 `read_archived_output` 分页；`get_turn_raw` 错误路径 |
 
-## Design notes
+## 设计说明
 
-- `src/core/` is pure TypeScript: no Cordis, no dsh runtime imports. It is unit-testable on
-  its own and portable to another harness.
-- `src/plugin/` is the Cordis adapter: `name`, `inject`, `Config`, `apply(ctx)`. It
-  implements `ctx.compaction` on its own fiber (so unload removes the service), registers
-  the tools and the system prompt section through `ctx.effect`, hides `<turn_index>` blocks
-  with a plugin-owned message projection, and intercepts `tools/post-execute`,
-  `agent/pre-step`, `agent/request-error`, `session/event` and `session/disposed`.
-- Surface folding uses the official shadow-price protocol: `compaction/prune` (with
-  `shadowedRange` / `shadowedSeqs` / `shadowedTokenCount`) immediately followed by a
-  replacement event carrying `surfaceOp: { op: 'replace', … }` and `sourceEventSeqs`.
-  `ctx.tokenMeter` replay therefore stays exact.
-- `4241e75` behaviour is preserved: interrupted and pre-mount turns are adopted before any
-  replacement (zero loss), and a compaction checkpoint message is never ingested as user
-  input.
+- `src/core/` 是纯 TypeScript：不 import Cordis，也不 import 任何 dsh 运行时。可独立单测，
+  可移植到别的 Harness。
+- `src/plugin/` 是 Cordis 适配层：`name`、`inject`、`Config`、`apply(ctx)`。它在自己的 fiber 上
+  实现 `ctx.compaction`（因此卸载即移除该服务），通过 `ctx.effect` 注册工具与系统提示段，用插件自有
+  message projection 隐藏 `<turn_index>`，并拦截 `tools/post-execute`、`agent/pre-step`、
+  `agent/request-error`、`session/event` 与 `session/disposed`。
+- 表面折叠使用官方「影子价格」协议：`compaction/prune`（带 `shadowedRange` / `shadowedSeqs` /
+  `shadowedTokenCount`）紧接一个带 `surfaceOp: { op: 'replace', … }` 与 `sourceEventSeqs` 的替换
+  事件，因此 `ctx.tokenMeter` 的重放保持精确。
+- `4241e75` 的行为完整保留：中断轮次与挂载前轮次在任何替换前先被采纳（零丢失），
+  checkpoint 消息永远不会被当作 user 输入 ingest。
 
-## License
+## 许可
 
-Apache-2.0 © the dsh-plugin-index-context authors — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0 © dsh-plugin-index-context authors —— 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
