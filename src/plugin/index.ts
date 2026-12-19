@@ -5,8 +5,10 @@
  * wires the pure indexed-context engine into dsh services:
  * - `ctx.compaction` (an `IndexContextCompactionEngine`, replaces `compaction-basic`)
  * - `ctx.systemPrompt` (strict grounding + `<turn_index>` contract)
- * - `ctx.tools` (`open_library`, `get_turn_raw`, `read_archived_output`)
- * - `tools/post-execute` waterfall (DSH compatibility: oversized tool output -> disk)
+ * - `ctx.tools` (`open_library`, `get_turn_raw`) — only these two model tools
+ * - `tools/post-execute` waterfall (native-first: DSH built-ins pass through;
+ *   a thin configurable fallback spills only non-native custom/MCP output to a
+ *   plain file readable by DSH's native `read` tool)
  * - `session/event` listeners (lossless turn ingestion; a compaction checkpoint is
  *   never ingested as user input; retrieval calls are recorded as read-backs)
  * - `agent/pre-step` (transient read folding, pending freeze-batch projection)
@@ -22,7 +24,7 @@
  * @module dsh-plugin-index-context/plugin/index
  */
 import { existsSync } from 'node:fs'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { CONTEXT_WINDOW_EXCEEDED_CODE } from '@deepseek-ai/dsh-llm'
@@ -34,10 +36,10 @@ import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-system-prompt'
-import type {} from '@deepseek-ai/dsh-tools'
+import type { PostToolDecision } from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-token-meter'
 import { sessionArchiveSegment, ToolOutputArchive } from '../core/archive.js'
-import { IndexContextEngine } from '../core/engine.js'
+import { IndexContextEngine, TRANSIENT_READ_TOOLS } from '../core/engine.js'
 import { PROMPT_SECTION_NAME, renderIndexContextPrompt } from '../core/prompt.js'
 import { extractTurnIndex } from '../core/summarizer.js'
 import { applyTurnEvent, collectTurn, createRawTurnBuilder, finalizeRawTurn } from '../core/turn.js'
@@ -45,9 +47,19 @@ import type { RawTurnBuilder } from '../core/turn.js'
 import { createLiveIndexContextOptions } from '../core/types.js'
 import type { RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
 import { IndexContextCompactionEngine, normalizeSessionEvents } from './compaction.js'
-import { TOOL_OUTPUT_MAX_BYTES, readConfig, readOptionalText } from './config.js'
+import { readConfig, readOptionalText } from './config.js'
 import type { Config as IndexContextConfig, RuntimeConfig } from './config.js'
 import { foldTransientReads } from './folding.js'
+import {
+  DEFAULT_FALLBACK_OUTPUT_MAX_BYTES,
+  hasNativeSpillNotice,
+  isDshNativeOutputTool,
+  MAX_FALLBACK_OUTPUT_MAX_BYTES,
+  MIN_FALLBACK_OUTPUT_MAX_BYTES,
+  renderSpillPlaceholder,
+  ToolOutputFallback,
+} from './output-fallback.js'
+import type { ExecutionWorldPathMapper, NativeSpillStoreLike } from './output-fallback.js'
 import { createStripTurnIndexProjection, messageHasTurnIndex, STRIP_RECORD_TYPE } from './projection.js'
 import { createIndexContextTools } from './tools.js'
 import { collectIndexContextTurnDetail, collectIndexContextUiState, readIndexContextArchive } from './ui-state.js'
@@ -74,7 +86,6 @@ function toOptions(config: RuntimeConfig): ResolvedIndexContextOptions {
     mode: readConfig(config.mode, 'freeze'),
     hotWindowTurns: readConfig(config.hotWindowTurns, 4),
     indexMaxChars: readConfig(config.indexMaxChars, 200),
-    toolOutputMaxBytes: TOOL_OUTPUT_MAX_BYTES,
     maxSessions: readConfig(config.maxSessions, 32),
   }))
 }
@@ -106,7 +117,7 @@ interface ConnectionRouteLike {
   }
 }
 
-/** Root data directory for per-session engine snapshots and tool-output archives. */
+/** Root data directory for per-session engine snapshots and legacy archive display. */
 function defaultDataRoot(): string {
   const fromEnv = process.env.DSH_HOME
   if (fromEnv !== undefined && fromEnv.length > 0) return `${fromEnv}/plugins/index-context`
@@ -136,6 +147,27 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const runtimeConfig = config as unknown as RuntimeConfig
   const options = toOptions(runtimeConfig)
   const archive = new ToolOutputArchive(`${defaultDataRoot()}/archive`)
+  const fallbackOutput = new ToolOutputFallback({
+    localRoot: () => {
+      const configured = readOptionalText(runtimeConfig.fallbackSpillDirectory)
+      return configured !== undefined ? resolve(configured) : join(defaultDataRoot(), 'spills')
+    },
+    nativeStore: () => {
+      try {
+        const store = (ctx as unknown as { get(name: string): unknown }).get('spillStore') as NativeSpillStoreLike | undefined
+        return store !== undefined && typeof store.saveText === 'function' ? store : undefined
+      } catch {
+        return undefined
+      }
+    },
+    filesystem: () => {
+      try {
+        return (ctx as unknown as { get(name: string): unknown }).get('fs') as ExecutionWorldPathMapper | undefined
+      } catch {
+        return undefined
+      }
+    },
+  })
   const warn = (message: string): void => {
     try {
       ctx.logger.warn(message)
@@ -171,7 +203,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const trackers = new Map<string, SessionTracker>()
   const stateReady = new Map<string, Promise<void>>()
   const persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
-  /** Ordered per-session mutation queue (event ingestion + tool output archiving). */
+  /** Ordered per-session mutation queue (event ingestion and snapshot restore). */
   const eventQueues = new Map<string, Promise<void>>()
   let disposed = false
 
@@ -319,6 +351,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     text: () => renderIndexContextPrompt(
       readConfig(runtimeConfig.indexMaxChars, 200),
       readConfig(runtimeConfig.strictGrounding, true),
+      { archiveReader: false },
     ),
     interpolate: false,
   }), 'index-context system prompt section')
@@ -389,39 +422,67 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     })
   })
 
-  // ─────────────────────── Tool output truncation interceptor ───────────────────────
-  // DSH compatibility layer: native harnesses truncate oversized tool output
-  // themselves. Under dsh the plugin does it, archiving the payload to disk.
+  // ─────────────────── Native-first tool output post-processing ───────────────────
+  // DSH built-ins already manage their own output (bash/pwsh spill files,
+  // read offset/limit/byte caps, web_fetch caps, bounded search/job output).
+  // Their results are never rewritten here. Only a non-native (custom/MCP)
+  // local text result above the configurable threshold is spilled: through
+  // ctx.spillStore when mounted, else a private plugin file. The placeholder
+  // is just path + head/tail preview; DSH's native read tool does retrieval.
 
   ctx.effect(() => ctx.on('tools/post-execute', async (exec, result, next) => {
+    const decision = await next()
+    if (decision.kind !== 'accept') return decision
+    // A canonical-value replacement belongs to whichever policy produced it;
+    // this thin fallback only ever replaces already-rendered text content.
+    const accept = decision as Extract<PostToolDecision, { kind: 'accept'; value?: undefined }>
+    if (Object.hasOwn(accept, 'value')) return accept
+    if (readConfig(runtimeConfig.fallbackOutputEnabled, true) !== true) return decision
     const agent = (exec as { agent?: AgentLike }).agent
     const session = agent?.session
-    if (session === undefined) return next()
-    if (exec.name === 'read_archived_output') return next()
-    const wireText = extractTextContent(result.content)
+    if (session === undefined) return decision
+    // A non-local execution target cannot read a host-written spill file.
+    const host = (exec as { host?: unknown }).host
+    if (host !== undefined && host !== null) return decision
+    if (isDshNativeOutputTool(exec.name) || TRANSIENT_READ_TOOLS.has(exec.name)) return decision
+    const content: readonly ContentBlock[] = accept.content ?? result.content
+    // Preserve mixed/image results untouched; the fallback is text-only.
+    if (!content.every(block => block.type === 'text')) return decision
+    const wireText = extractTextContent(content as ContentBlock[])
     const utf8Bytes = Buffer.byteLength(wireText, 'utf8')
-    if (utf8Bytes <= options.toolOutputMaxBytes) return next()
+    const configuredMax = readConfig(runtimeConfig.fallbackOutputMaxBytes, DEFAULT_FALLBACK_OUTPUT_MAX_BYTES)
+    const maxBytes = Number.isFinite(configuredMax)
+      ? Math.min(MAX_FALLBACK_OUTPUT_MAX_BYTES, Math.max(MIN_FALLBACK_OUTPUT_MAX_BYTES, Math.trunc(configuredMax)))
+      : DEFAULT_FALLBACK_OUTPUT_MAX_BYTES
+    if (utf8Bytes <= maxBytes) return decision
+    // DSH's native spill-policy may already have bounded this custom/MCP result.
+    if (hasNativeSpillNotice(wireText)) return decision
     const sessionId = String(session.id)
     try {
-      const decision = await enqueueSession(sessionId, async () => {
-        await engineEnsure(sessionId)
-        return engine.ingestToolOutput(sessionId, {
-          toolName: exec.name,
-          callId: String(exec.callId),
-          text: wireText,
-        })
+      const saved = await fallbackOutput.save({
+        sessionId,
+        toolName: exec.name,
+        callId: String(exec.callId),
+        text: wireText,
       })
-      if (!decision.archived) return next()
-      persistSnapshot(sessionId)
-      const content: ContentBlock[] = [{ type: 'text', text: decision.content }]
-      return { kind: 'accept', content }
+      const rendered = renderSpillPlaceholder({
+        toolName: exec.name,
+        text: wireText,
+        bytes: utf8Bytes,
+        lines: wireText.length === 0 ? 0 : wireText.split('\n').length,
+        location: saved.location,
+        ...saved.retrievalHint === undefined ? {} : { retrievalHint: saved.retrievalHint },
+        maxBytes,
+      })
+      if (rendered === undefined) return accept
+      return { ...accept, content: [{ type: 'text', text: rendered }] }
     } catch (error: unknown) {
-      // Archiving is a compatibility optimization; a failing disk must not
-      // turn an otherwise successful tool call into a failed result.
-      warn(`index-context: tool output archiving failed for session ${sessionId}: ${String(error)}`)
-      return next()
+      // The fallback is best-effort: disk/spill failures must never hide the
+      // original result or turn a successful tool call into an error.
+      warn(`index-context: non-native tool output spill failed for session ${sessionId}: ${String(error)}`)
+      return accept
     }
-  }), 'index-context tool output interceptor')
+  }), 'index-context native-first tool output fallback')
 
   // ─────────────────────── Turn ingestion ───────────────────────
 

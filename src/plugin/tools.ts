@@ -6,12 +6,11 @@
  * - `get_turn_raw({ turn_id, offset? })`: read the lossless cold-ledger raw
  *   record of one turn; the read bumps the disk-side `recall_count` of that
  *   turn. `offset` continues from the line printed as the next page.
- * - `read_archived_output({ archive_id })`: DSH compatibility layer — page
- *   through an oversized tool output that was truncated to disk. Native
- *   harnesses truncate their own tool output; this exists for the DSH host.
  *
- * All three are transient read-backs: their results are folded to compact
- * placeholders on the next turn by the plugin's `SurfaceOp` pass.
+ * Both are transient read-backs: their results are folded to compact
+ * placeholders on the next turn by the plugin's `SurfaceOp` pass. The plugin
+ * registers no tool-output reader: DSH's native `read` tool pages through
+ * native spill files and the fallback spill files directly.
  *
  * The two resident tools keep the minimal v1.0.0 schema: one required id; the
  * line limit stays an internal safety bound, never a model-facing knob.
@@ -28,9 +27,6 @@ export const MAX_READ_LINES = 300
 /** Default line budget for one `get_turn_raw` call. */
 export const DEFAULT_READ_LINES = 120
 
-/** Default line budget for one `read_archived_output` call. */
-export const DEFAULT_ARCHIVE_LINES = 80
-
 /** Resolve the owning session id from a tool execution context. */
 function sessionIdOf(exec: Pick<ToolRunContext, 'agent'>): string {
   const session = exec.agent?.session
@@ -46,7 +42,7 @@ function clampInt(value: number | undefined, fallback: number, min: number, max:
   return Math.min(max, Math.max(min, numeric))
 }
 
-/** Build the three tool definitions bound to one engine instance. */
+/** Build the two model tool definitions bound to one engine instance. */
 export function createIndexContextTools(engine: IndexContextEngine): ToolDefinition[] {
   const openLibrary = defineTool({
     name: 'open_library',
@@ -140,64 +136,5 @@ export function createIndexContextTools(engine: IndexContextEngine): ToolDefinit
     },
   })
 
-  const readArchivedOutput = defineTool({
-    name: 'read_archived_output',
-    description: 'Page through an oversized tool output that was truncated and archived to disk (identified by archive_id from the [tool output archived ...] placeholder). Supports offset/limit line pagination and an optional keyword filter that returns matching lines with their line numbers. Use it instead of guessing omitted output. DSH compatibility layer: native harnesses truncate their own tool output.',
-    parameters: {
-      archive_id: { type: 'string', required: true, description: 'The archive_id printed in the archive placeholder.' },
-      offset: { type: 'integer', description: '1-based first line (or first keyword match) to return. Defaults to 1.' },
-      limit: { type: 'integer', description: 'Maximum lines to return. Defaults to 80; clamped to 300.' },
-      keyword: { type: 'string', description: 'Optional case-insensitive substring; returns matching lines only.' },
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        properties: {
-          found: { type: 'boolean', required: true },
-          archive_id: { type: 'string', required: true },
-          text: { type: 'string', required: true },
-          offset: { type: 'integer', required: true },
-          returned_lines: { type: 'integer', required: true },
-          total_lines: { type: 'integer', required: true },
-          next_offset: { oneOf: [{ type: 'integer' }, { type: 'null' }], required: true },
-        },
-      },
-      render: (_args, value) => [{ type: 'text', text: value.text }],
-    },
-    isConcurrencySafe: () => true,
-    async execute(args, exec) {
-      const sessionId = sessionIdOf(exec)
-      const offset = clampInt(args.offset, 1, 1, Number.MAX_SAFE_INTEGER)
-      const limit = clampInt(args.limit, DEFAULT_ARCHIVE_LINES, 1, MAX_READ_LINES)
-      const result = await engine.readArchivedOutput(args.archive_id.trim(), {
-        offset,
-        limit,
-        sessionId,
-        ...args.keyword === undefined ? {} : { keyword: args.keyword },
-      })
-      if (result === undefined) {
-        return {
-          found: false,
-          archive_id: args.archive_id,
-          text: `Archive "${args.archive_id}" was not found for this host. Only archive_id values printed in [tool output archived ...] placeholders can be read; do not invent content for missing archives.`,
-          offset,
-          returned_lines: 0,
-          total_lines: 0,
-          next_offset: null,
-        }
-      }
-      return {
-        found: true,
-        archive_id: args.archive_id,
-        text: result.text,
-        offset: result.page.offset,
-        returned_lines: result.page.returnedLines,
-        total_lines: result.page.totalLines,
-        next_offset: result.page.nextOffset,
-      }
-    },
-  })
-
-  return [openLibrary, getTurnRaw, readArchivedOutput]
+  return [openLibrary, getTurnRaw]
 }

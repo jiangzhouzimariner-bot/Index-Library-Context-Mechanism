@@ -1,22 +1,19 @@
 /**
  * Transient read-back folding tests (emulated `ephemeral`).
  *
- * The three built-in retrieval tools (`open_library`, `get_turn_raw`,
- * `read_archived_output`) are transient: their big results are folded to a
- * compact placeholder via the official `compaction/prune` + `SurfaceOp replace`
+ * The two plugin retrieval tools (`open_library`, `get_turn_raw`) are
+ * transient: their big results are folded to a compact placeholder via the
+ * official `compaction/prune` + `SurfaceOp replace`
  * protocol at the next turn's pre-step, so read-backs never bloat the hot
  * window. The append-only raw log keeps the original tool results, and the
  * read-back weight boost stays recorded.
  */
-import { closeSync, existsSync, openSync, readFileSync, rmSync } from 'node:fs'
-import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import * as plugin from '../src/index.js'
 import { FOLDED_PREFIX } from '../src/plugin/folding.js'
 import { IndexContextCompactionEngine } from '../src/plugin/compaction.js'
 import {
   derivedText,
-  executeTool,
   executeToolStep,
   finishTurn,
   appendUserMessage,
@@ -38,30 +35,6 @@ async function boot(config: Record<string, unknown>, sessionId: string, register
   const harness = await mountHarness(plugin, config, { sessionId, ...registerTools === undefined ? {} : { registerTools } })
   harnesses.push(harness)
   return harness
-}
-
-/** Register a mock tool that returns a giant output through the real pipeline. */
-function registerBigTool(ctx: PluginTestHarness['ctx']): void {
-  ctx.tools.register({
-    name: 'big_tool',
-    description: 'Returns an oversized payload',
-    parameters: { type: 'object', properties: {}, additionalProperties: true } as never,
-    output: {
-      schema: { type: 'string' },
-      render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }],
-    },
-    execute: async () => `BIG-HEAD ${Array.from({ length: 120 }, (_, i) => `log line ${i + 1}: ${'payload '.repeat(8)}`).join('\n')} BIG-TAIL`,
-  } as never)
-  ctx.tools.register({
-    name: 'small_tool',
-    description: 'Returns a tiny payload',
-    parameters: { type: 'object', properties: {}, additionalProperties: true } as never,
-    output: {
-      schema: { type: 'string' },
-      render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }],
-    },
-    execute: async () => 'tiny-ok',
-  } as never)
 }
 
 describe('transient folding: open_library and get_turn_raw results fold next turn', () => {
@@ -157,135 +130,11 @@ describe('transient folding: open_library and get_turn_raw results fold next tur
   })
 })
 
-describe('transient folding: read_archived_output pagination and folding', () => {
-  it('archives big tool output to disk, serves paginated reads, and folds the read-back next turn', async () => {
-    const harness = await boot({ mode: 'freeze', hotWindowTurns: 5 }, 'archive-fold', registerBigTool)
-    const { ctx, session, agent } = harness
-
-    // Turn 1: call big_tool through the real pipeline -> truncated + archived.
-    beginTurn(session, 1)
-    await runPreStep(ctx, agent, 1)
-    appendUserMessage(session, 'dump the logs')
-    const big = await executeToolStep(ctx, agent, 1, 1, 'call-big', 'big_tool', {})
-    expect(big.isError).toBe(false)
-    expect(big.text).toContain('[tool output archived: tool=big_tool;')
-    expect(big.text).toContain('archive_id=arc_')
-    expect(big.text).toContain('Head preview:')
-    expect(big.text).toContain('Tail preview:')
-    expect(big.text).toContain('read_archived_output')
-    const archiveId = /archive_id=(arc_[a-f0-9]{12}_[a-f0-9]{6})/.exec(big.text)?.[1] ?? ''
-    expect(archiveId).toMatch(/^arc_/)
-
-    // The model-visible tool result on the surface is the compact placeholder.
-    const surfaceTool = session.deriveMessages().find(message => message.role === 'tool')
-    const surfaceText = surfaceTool?.content.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
-    expect(surfaceText.length).toBeLessThan(2048)
-    expect(surfaceText).toContain('archive_id=' + archiveId)
-
-    // A small tool output is passed through untouched.
-    const small = await executeToolStep(ctx, agent, 1, 2, 'call-small', 'small_tool', {})
-    expect(small.isError).toBe(false)
-    expect(small.text).toBe('tiny-ok')
-
-    // The full original payload is on disk under the per-session archive directory.
-    const dshHome = process.env.DSH_HOME as string
-    const archiveDir = join(dshHome, 'plugins', 'index-context', 'archive')
-    expect(existsSync(archiveDir)).toBe(true)
-    const archived = session.deriveMessages()
-    void archived
-
-    finishTurn(session, 1, 3, 'dumped <turn_index>dumped 120 log lines; archived for paging</turn_index>')
-
-    // Turn 2: read the archive in pages via read_archived_output.
-    beginTurn(session, 2)
-    await runPreStep(ctx, agent, 2)
-    appendUserMessage(session, 'show lines 10-14')
-    const page1 = await executeToolStep(ctx, agent, 2, 1, 'call-page1', 'read_archived_output', { archive_id: archiveId, offset: 10, limit: 5 })
-    expect(page1.isError).toBe(false)
-    expect(page1.text).toContain('Lines 10-14 of 120')
-    expect(page1.text).toContain('log line 10:')
-    expect(page1.text).toContain('offset=15')
-    const keyword = await executeToolStep(ctx, agent, 2, 2, 'call-kw', 'read_archived_output', { archive_id: archiveId, keyword: 'log line 77' })
-    expect(keyword.isError).toBe(false)
-    expect(keyword.text).toContain('Keyword "log line 77" matches')
-    // Unknown archive id: explicit not-found text, never invented content.
-    const missing = await executeToolStep(ctx, agent, 2, 3, 'call-missing', 'read_archived_output', { archive_id: 'arc_000000000000_000000' })
-    expect(missing.isError).toBe(false)
-    expect(missing.text).toContain('was not found')
-    finishTurn(session, 2, 4, 'here you go <turn_index>paged archived logs for turn 1</turn_index>')
-
-    // Turn 3 pre-step: the three read_archived_output results fold into placeholders.
-    beginTurn(session, 3)
-    await runPreStep(ctx, agent, 3)
-    const toolTexts = session.deriveMessages().filter(message => message.role === 'tool')
-      .map(message => message.content.map(block => block.type === 'text' ? block.text : '').join(''))
-    const foldedReads = toolTexts.filter(text => text.includes(FOLDED_PREFIX))
-    expect(foldedReads.length).toBe(3)
-    expect(foldedReads.every(text => text.includes('read_archived_output'))).toBe(true)
-    expect(foldedReads.every(text => text.includes('(turn 2)'))).toBe(true)
-    // The original turn-1 big_tool placeholder is NOT a transient tool, so it is not folded.
-    expect(toolTexts.some(text => text.includes('[tool output archived:'))).toBe(true)
-    // No archived page content remains on the visible surface.
-    expect(toolTexts.join('\n')).not.toContain('Keyword "log line 77" matches')
-    // The raw log still holds the full paged reads.
-    const rawToolResults = session.snapshotEvents()
-      .filter(event => event.type === 'tool/result')
-      .map(event => JSON.stringify(event))
-    expect(rawToolResults.some(text => text.includes('Keyword \\"log line 77\\" matches') || text.includes('Keyword "log line 77" matches'))).toBe(true)
-  })
-
-  it('archive ids are content distinct per call and stored under a session-isolated directory', async () => {
-    const harness = await boot({ mode: 'freeze', hotWindowTurns: 5 }, 'isolated/a', registerBigTool)
-    const { ctx, session, agent } = harness
-    beginTurn(session, 1)
-    await runPreStep(ctx, agent, 1)
-    appendUserMessage(session, 'dump')
-    const first = await executeToolStep(ctx, agent, 1, 1, 'call-a', 'big_tool', {})
-    const second = await executeToolStep(ctx, agent, 1, 2, 'call-b', 'big_tool', {})
-    const idA = /archive_id=(arc_[a-f0-9]{12}_[a-f0-9]{6})/.exec(first.text)?.[1]
-    const idB = /archive_id=(arc_[a-f0-9]{12}_[a-f0-9]{6})/.exec(second.text)?.[1]
-    expect(idA).toBeTruthy()
-    expect(idB).toBeTruthy()
-    expect(idA).not.toBe(idB)
-    // The session segment for a hostile-ish id has no path separators.
-    const dshHome = process.env.DSH_HOME as string
-    const archiveDir = join(dshHome, 'plugins', 'index-context', 'archive')
-    const isolated = ctx.compaction as IndexContextCompactionEngine
-    const dir = isolated.currentEngine.archive.sessionDir('isolated/a')
-    expect(dir.startsWith(archiveDir)).toBe(true)
-    expect(dir).not.toContain('isolated/a')
-    void readFileSync
-    void closeSync
-    void openSync
-    void rmSync
-    finishTurn(session, 1, 3, 'ok <turn_index>ok</turn_index>')
-  })
-
-  it('read_archived_output results over 2 KiB are NOT re-archived (exempt tool)', async () => {
-    const harness = await boot({ mode: 'freeze', hotWindowTurns: 5 }, 'exempt-session', registerBigTool)
-    const { ctx, agent, session } = harness
-    beginTurn(session, 1)
-    await runPreStep(ctx, agent, 1)
-    appendUserMessage(session, 'dump')
-    const big = await executeToolStep(ctx, agent, 1, 1, 'call-big', 'big_tool', {})
-    const archiveId = /archive_id=(arc_[a-f0-9]{12}_[a-f0-9]{6})/.exec(big.text)?.[1] ?? ''
-    finishTurn(session, 1, 2, 'dumped <turn_index>dumped</turn_index>')
-
-    // Direct call through the generic helper with a huge limit -> result exceeds 2 KiB.
-    beginTurn(session, 2)
-    await runPreStep(ctx, agent, 2)
-    const result = await executeTool(ctx, agent, 'read_archived_output', { archive_id: archiveId, offset: 1, limit: 200 }, 'call-big-read', { turn: 2, step: 1 })
-    expect(result.isError).toBe(false)
-    expect(result.text.length).toBeGreaterThan(2048)
-    // Not recursively archived: the output contains the archive page, not a new archive placeholder.
-    expect(result.text).not.toContain('[tool output archived:')
-    expect(result.text).toContain('Lines 1-120 of 120')
-  })
-})
-
-describe('transient folding: stored get_turn_raw beyond 2 KiB is still exempt from archive', () => {
-  it('builds a huge cold-ledger turn and pages it without recursive archiving', async () => {
-    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 120 }, 'huge-raw')
+describe('transient folding: oversized plugin retrieval output is never spilled', () => {
+  it('pages a huge cold-ledger turn verbatim even below the non-native fallback threshold', async () => {
+    // Deliberately lower than the retrieval page: plugin tools must bypass the
+    // custom/MCP-only fallback and keep their own paging contract.
+    const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 120, fallbackOutputMaxBytes: 512 }, 'huge-raw')
     const { ctx, session, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine
     // Turn 1: big tool output → recorded raw.
@@ -304,7 +153,8 @@ describe('transient folding: stored get_turn_raw beyond 2 KiB is still exempt fr
     // the first page stays bounded while the raw content is reachable.
     const first = await executeToolStep(ctx, agent, 3, 1, 'call-raw-1', 'get_turn_raw', { turn_id: 1 })
     expect(first.isError).toBe(false)
-    expect(first.text).not.toContain('[tool output archived:')
+    expect(first.text).not.toContain('[tool output spilled:')
+    expect(first.text).not.toContain('Full output file:')
     expect(first.text).toContain('entry 1:')
     expect(first.text).toContain('[turn 1 raw | lines 1-')
     // The raw record is larger than one page: the footer prints the next offset.
@@ -317,5 +167,15 @@ describe('transient folding: stored get_turn_raw beyond 2 KiB is still exempt fr
     expect(second.text).toContain('entry 121:')
     expect(second.text).not.toContain('entry 1:')
     finishTurn(session, 3, 12, 'done <turn_index>read raw turn one</turn_index>')
+
+    // The next turn folds both plugin read-backs (and nothing else).
+    beginTurn(session, 4)
+    await runPreStep(ctx, agent, 4)
+    const toolTexts = session.deriveMessages().filter(message => message.role === 'tool')
+      .map(message => message.content.map(block => block.type === 'text' ? block.text : '').join(''))
+    expect(toolTexts).toHaveLength(2)
+    expect(toolTexts.every(text => text.startsWith(FOLDED_PREFIX))).toBe(true)
+    expect(toolTexts[0]).toContain('get_turn_raw')
+    expect(toolTexts.join('\n')).not.toContain('entry 121:')
   })
 })

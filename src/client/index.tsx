@@ -1,7 +1,8 @@
 /**
  * Browser half of `dsh-plugin-index-context`:
- * - the `索引库` view tab in the Conversation view tab row, and
- * - the configuration page on the dsh Plugins page (bundle config slot),
+ * - the `索引库` view tab in the Conversation view tab row;
+ * - the configuration page on the dsh Plugins page (bundle config slot), and
+ * - the same configuration form in the dsh Settings panel (`settings.section`),
  *   backed by the Host `index-context` settings namespace.
  *
  * The client host serves this bundle at `exports["./client"]`; the package
@@ -42,10 +43,24 @@ export function apply(ctx: Context): void {
   ctx.inject(['configForms'], (scope) => {
     const controller = new IndexContextFormController(scope.configForms.get(INDEX_CONTEXT_NAMESPACE))
     scope.effect(() => () => { controller.dispose() }, 'index-context: config form subscription')
-    scope.effect(() => scope.configForms.whileServed([INDEX_CONTEXT_NAMESPACE], () => scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
-      name: 'plugins.bundle.config',
-      key: BUNDLE_NAME,
-      inject: () => controller.inject(),
-    }, ConfigPage))), 'index-context: config page')
+    const registerConfigPages = (): (() => void) => {
+      const disposeBundlePage = scope.slots.inject('plugins.bundle.config', () => scope.slots.register({
+        name: 'plugins.bundle.config',
+        key: BUNDLE_NAME,
+        inject: () => controller.inject(),
+      }, ConfigPage))
+      const disposeSettingsSection = scope.slots.inject('settings.section', () => scope.slots.register({
+        name: 'settings.section',
+        id: 'index-context',
+        order: 30,
+        label: '索引库',
+        inject: () => controller.inject(),
+      }, ConfigPage))
+      return () => {
+        disposeSettingsSection()
+        disposeBundlePage()
+      }
+    }
+    scope.effect(() => scope.configForms.whileServed([INDEX_CONTEXT_NAMESPACE], registerConfigPages), 'index-context: config pages')
   })
 }

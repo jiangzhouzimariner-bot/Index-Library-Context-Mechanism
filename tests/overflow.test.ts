@@ -298,7 +298,7 @@ describe('overflow: executeToolStep helper sanity (used above)', () => {
     beginTurn(session, 1)
     await runPreStep(ctx, agent, 1)
     appendUserMessage(session, 'run tool')
-    const outcome = await executeToolStep(ctx, agent, 1, 1, 'call-1', 'read_archived_output', { archive_id: 'arc_000000000000_000000' })
+    const outcome = await executeToolStep(ctx, agent, 1, 1, 'call-1', 'get_turn_raw', { turn_id: 1 })
     expect(outcome.isError).toBe(false)
     finishTurn(session, 1, 2, 'done <turn_index>tool call done</turn_index>')
     expect(session.surface.nodes.length).toBeGreaterThan(0)

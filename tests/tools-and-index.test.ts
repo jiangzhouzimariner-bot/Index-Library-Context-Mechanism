@@ -1,7 +1,8 @@
 /**
  * Model-authored turn indexing, plugin-level hard truncation, fallback
- * extractor, `<turn_index>` projection stripping, and the tool-output
- * truncation + pagination contract at the plugin level.
+ * extractor, `<turn_index>` projection stripping, and the minimal two-tool
+ * model schema at the plugin level. Native-first output handling lives in
+ * `output-fallback.test.ts`.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import * as plugin from '../src/index.js'
@@ -12,7 +13,6 @@ import {
   beginTurn,
   derivedText,
   executeTool,
-  executeToolStep,
   finishTurn,
   mountHarness,
   runPreStep,
@@ -174,97 +174,23 @@ describe('turn_index projection: plugin-owned @messageProjection', () => {
   })
 })
 
-describe('tool output truncation + read_archived_output at plugin level', () => {
-  it('auto-truncates a >2 KiB tool result, records archive metadata, and serves paged reads', async () => {
-    const harness = await boot({ mode: 'freeze', hotWindowTurns: 5 }, 'intercept-session')
-    const { ctx, session, agent } = harness
-    const compaction = ctx.compaction as IndexContextCompactionEngine
+describe('plugin model tools: only open_library and get_turn_raw', () => {
+  it('registers no archive reader and keeps get_turn_raw argument and not-found contracts', async () => {
+    const harness = await boot({ mode: 'freeze', hotWindowTurns: 5 }, 'tool-contract-session')
+    const { ctx, agent } = harness
+    expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library'])
+    expect(ctx.tools.get('read_archived_output')).toBeUndefined()
 
-    // Register a tool whose UTF-8 output is just below and just above 2048 bytes.
-    ctx.tools.register({
-      name: 'emit_bytes',
-      description: 'Emits a payload of a requested byte size',
-      parameters: { type: 'object', properties: { bytes: { type: 'integer', required: true } }, additionalProperties: false } as never,
-      output: {
-        schema: { type: 'string' },
-        render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }],
-      },
-      execute: async (args: unknown) => {
-        const bytes = Number((args as { bytes?: number }).bytes ?? 0)
-        if (bytes === 2048) return 'q'.repeat(bytes)
-        // ASCII only. Each full line is 44 chars ("NNN:" + 40 letters); joined by '\n'
-        // n full lines occupy 45*n - 1 bytes.
-        const line = 'abcdefghijklmnopqrstuvwxyz0123456789ABCD'
-        const fullLines = Math.floor((bytes + 1) / 45)
-        const lines = Array.from({ length: fullLines }, (_, i) => `${String(i + 1).padStart(3, '0')}:${line}`)
-        let text = lines.join('\n')
-        const remaining = bytes - text.length
-        if (remaining > 0) text += '\n' + 'x'.repeat(remaining - 1)
-        return text
-      },
-    } as never)
-    await new Promise(resolve => setTimeout(resolve, 10))
-
-    // Exactly 2048 bytes: NOT archived (threshold is strictly greater than).
-    const atLimit = await executeTool(ctx, agent, 'emit_bytes', { bytes: 2048 }, 'call-at-limit')
-    expect(atLimit.isError).toBe(false)
-    expect(Buffer.byteLength(atLimit.text, 'utf8')).toBe(2048)
-    expect(atLimit.text).not.toContain('[tool output archived')
-
-    // Exactly 3000 bytes (66 full lines + one partial 67th line): archived.
-    const overLimit = await executeTool(ctx, agent, 'emit_bytes', { bytes: 3000 }, 'call-over-limit')
-    expect(overLimit.isError).toBe(false)
-    expect(overLimit.text).toContain('[tool output archived: tool=emit_bytes;')
-    expect(overLimit.text).toMatch(/archive_id=arc_[a-f0-9]{12}_[a-f0-9]{6}/)
-    expect(overLimit.text).toMatch(/bytes=3000/)
-    const archiveId = /archive_id=(arc_[a-f0-9]{12}_[a-f0-9]{6})/.exec(overLimit.text)?.[1] as string
-    expect(overLimit.text.length).toBeLessThan(2048)
-
-    // Engine recorded the archive and the raw full payload is on disk.
-    const record = compaction.currentEngine.archive
-    const meta = await record.readMeta(archiveId)
-    expect(meta?.bytes).toBe(3000)
-    expect(meta?.toolName).toBe('emit_bytes')
-    expect(meta?.sessionId).toBe('intercept-session')
-
-    // read_archived_output pagination: default limit 80, clamped max 300, optional keyword.
-    const page = await executeTool(ctx, agent, 'read_archived_output', { archive_id: archiveId, offset: 2, limit: 3 }, 'call-page')
-    expect(page.isError).toBe(false)
-    expect(page.text).toContain('Lines 2-4 of 67')
-    expect(page.text).toContain('002:abcdefghijklmnopqrstuvwxyz0123456789ABCD')
-    expect(page.text).toContain('offset=5')
-
-    // A too-large model-supplied limit is clamped to 300 lines, keeping one read bounded.
-    const clamped = await executeTool(ctx, agent, 'read_archived_output', { archive_id: archiveId, offset: 1, limit: 99999 }, 'call-clamped')
-    expect(clamped.isError).toBe(false)
-    expect(clamped.text).toContain('Lines 1-67 of 67')
-    expect(clamped.text).toContain('End of archive.')
-    expect(clamped.text.length).toBeLessThan(6000)
-
-    // Keyword filter returns matching lines with original line numbers.
-    const keyword = await executeTool(ctx, agent, 'read_archived_output', { archive_id: archiveId, keyword: '010:abcdef' }, 'call-kw')
-    expect(keyword.text).toContain('Keyword "010:abcdef" matches')
-    expect(keyword.text).toContain('10: 010:abcdef')
-
-    // Unknown archive id returns an explicit not-found message (no hallucinated content).
-    const missing = await executeTool(ctx, agent, 'read_archived_output', { archive_id: 'arc_111111111111_222222' }, 'call-missing')
-    expect(missing.isError).toBe(false)
-    expect(missing.text).toContain('was not found')
-
-    // Invalid arguments are rejected by the tool schema (turn_id missing for get_turn_raw).
     const badArgs = await executeTool(ctx, agent, 'get_turn_raw', {}, 'call-bad-args')
     expect(badArgs.isError).toBe(true)
 
-    // get_turn_raw for a non-existent turn returns found:false with guidance.
     const notFound = await executeTool(ctx, agent, 'get_turn_raw', { turn_id: 999 }, 'call-not-found')
     expect(notFound.isError).toBe(false)
     expect(notFound.text).toContain('does not exist')
-
-    void session
   })
 
-  it('tool interceptor needs an agent: standalone calls are untouched', async () => {
-    const harness = await boot({}, 'no-agent-session')
+  it('leaves standalone non-native calls untouched because there is no agent session', async () => {
+    const harness = await boot({ fallbackOutputMaxBytes: 512 }, 'no-agent-session')
     const { ctx } = harness
     ctx.tools.register({
       name: 'big_standalone',
@@ -280,6 +206,6 @@ describe('tool output truncation + read_archived_output at plugin level', () => 
     })
     const text = result.results[0]?.result.content.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
     expect(text).toBe('X'.repeat(5000))
-    expect(text).not.toContain('[tool output archived')
+    expect(text).not.toContain('[tool output spilled:')
   })
 })

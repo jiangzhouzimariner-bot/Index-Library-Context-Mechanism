@@ -176,7 +176,7 @@ describe('mechanical recall: open_library ranks its own output by recall', () =>
 })
 
 describe('mechanical recall: tool outputs feed the cold ledger too', () => {
-  it('an archived giant tool output is kept in the raw turn record', async () => {
+  it('a giant native tool output is kept losslessly in the raw turn record', async () => {
     const harness = await boot({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 }, 'raw-tool-session')
     const { ctx, agent } = harness
     const compaction = ctx.compaction as IndexContextCompactionEngine

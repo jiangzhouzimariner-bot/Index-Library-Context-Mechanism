@@ -33,7 +33,11 @@ export interface IndexContextOptions {
   hotWindowTurns?: number
   /** Hard character budget for one immutable turn summary. */
   indexMaxChars?: number
-  /** Tool outputs whose UTF-8 size exceeds this many bytes are archived to disk. Defaults to 2048 (2 KiB). */
+  /**
+   * Legacy compatibility-layer archive threshold (bytes) used only by the
+   * optional core `ingestToolOutput` API. Defaults to 2048. The DSH adapter
+   * does not use it; its thin non-native fallback is configured separately.
+   */
   toolOutputMaxBytes?: number
   /**
    * Upper bound on session states kept in memory at once. When a new session
@@ -259,7 +263,7 @@ export interface ArchivedToolRecord {
   readonly path: string
 }
 
-/** One page returned by `read_archived_output`. */
+/** One page returned by the legacy core `readArchivedOutput` API. */
 export interface ArchivePage {
   readonly archiveId: string
   readonly text: string

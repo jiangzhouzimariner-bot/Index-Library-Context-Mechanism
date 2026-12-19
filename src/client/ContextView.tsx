@@ -11,7 +11,7 @@
  * and 落盘工具输出 (loaded on demand; each output opens its full text).
  *
  * Polls `GET api/index-context/state?sessionId=…` every two seconds while
- * mounted; turn detail and archive text load on demand.
+ * mounted; turn detail and legacy archive text (compatibility display) load on demand.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { MouseEvent, ReactElement, ReactNode } from 'react'

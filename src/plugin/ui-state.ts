@@ -17,7 +17,9 @@
  * `foldSurface` replays the log's surface operations to get the current
  * model-visible nodes, which the composition split prices. The index engine
  * (loaded from the archive snapshot by `ensureState`) supplies libraries,
- * summaries and hot turns; the archive supplies oversized tool outputs.
+ * summaries and hot turns. The archive area is kept only for compatibility
+ * display of historical `archive_id` tool outputs; the native-first adapter
+ * never creates new ones and exposes no model-facing archive reader.
  *
  * @module dsh-plugin-index-context/plugin/ui-state
  */
@@ -82,7 +84,7 @@ export interface UiTurnGroup {
   readonly turns: readonly UiTurnNode[]
 }
 
-/** One archived tool output belonging to a turn. */
+/** One legacy archived tool output belonging to a turn (compatibility display only). */
 export interface UiArchiveRef {
   readonly archiveId: string
   readonly toolName: string
@@ -230,7 +232,7 @@ function contextWindowOf(events: readonly SessionEvent[]): number | undefined {
   return undefined
 }
 
-/** Map turn id to the archive ids its tool results reference, in log order. */
+/** Map turn id to legacy archive ids its tool results reference, in log order. */
 function archiveIdsByTurn(events: readonly SessionEvent[]): Map<number, readonly string[]> {
   const byTurn = new Map<number, Set<string>>()
   for (const event of events) {

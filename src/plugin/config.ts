@@ -12,6 +12,11 @@
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
 import type { IndexMode } from '../core/types.js'
+import {
+  DEFAULT_FALLBACK_OUTPUT_MAX_BYTES,
+  MAX_FALLBACK_OUTPUT_MAX_BYTES,
+  MIN_FALLBACK_OUTPUT_MAX_BYTES,
+} from './output-fallback.js'
 
 /** User-facing plugin configuration (all fields optional; defaults come from the schema). */
 export interface Config {
@@ -53,6 +58,23 @@ export interface Config {
    * at pack time. Leave unset (or empty) to follow the session's current route.
    */
   librarySummaryModel?: string
+  /**
+   * Thin fallback for non-native tools (custom tools and MCP tools) whose text
+   * output has no native truncation/spill. DSH built-in tools are never
+   * intercepted. Defaults to `true`.
+   */
+  fallbackOutputEnabled?: boolean
+  /**
+   * UTF-8 byte threshold above which a non-native local tool result is saved
+   * and replaced by a path + head/tail preview. Defaults to 65536 (64 KiB).
+   */
+  fallbackOutputMaxBytes?: number
+  /**
+   * Directory for plugin-written fallback spill files when DSH's native
+   * `ctx.spillStore` backend is not mounted. Defaults to
+   * `$DSH_HOME/plugins/index-context/spills` (or `~/.dsh/plugins/index-context/spills`).
+   */
+  fallbackSpillDirectory?: string
 }
 
 /** Resolved configuration delivered to `apply`: every field is a live reference to the current value. */
@@ -64,6 +86,9 @@ export interface RuntimeConfig {
   maxSessions: Volatile<number>
   librarySummaryProvider: Volatile<string | undefined>
   librarySummaryModel: Volatile<string | undefined>
+  fallbackOutputEnabled: Volatile<boolean>
+  fallbackOutputMaxBytes: Volatile<number>
+  fallbackSpillDirectory: Volatile<string | undefined>
 }
 
 /** Schemastery schema (Cordis validates plugin config against this). */
@@ -110,6 +135,23 @@ export const Config: z<Config, RuntimeConfig> = z.object({
     .string()
     .description('Model id for the auxiliary call that writes the Tier-2 library index at pack time. Leave empty to follow the session route.')
     .volatile(),
+  fallbackOutputEnabled: z
+    .boolean()
+    .default(true)
+    .description('Spill oversized results of non-native tools (custom/MCP) to a file readable by DSH native read. DSH built-in tools are always passed through untouched.')
+    .volatile(),
+  fallbackOutputMaxBytes: z
+    .number()
+    .min(MIN_FALLBACK_OUTPUT_MAX_BYTES)
+    .max(MAX_FALLBACK_OUTPUT_MAX_BYTES)
+    .step(1)
+    .default(DEFAULT_FALLBACK_OUTPUT_MAX_BYTES)
+    .description('UTF-8 byte threshold for the non-native tool output fallback. Default 65536 (64 KiB).')
+    .volatile(),
+  fallbackSpillDirectory: z
+    .string()
+    .description('Local directory for fallback spill files when DSH ctx.spillStore is not mounted. Leave empty for $DSH_HOME/plugins/index-context/spills.')
+    .volatile(),
 })
 
 /**
@@ -140,6 +182,3 @@ export function readOptionalText(field: Volatile<string | undefined> | string | 
   const trimmed = raw.trim()
   return trimmed.length === 0 ? undefined : trimmed
 }
-
-/** Constant DSH compatibility-layer threshold for tool output archiving (2 KiB). */
-export const TOOL_OUTPUT_MAX_BYTES = 2048

@@ -14,12 +14,15 @@ function newEngine(options: IndexContextOptions, root?: string): IndexContextEng
 }
 
 describe('IndexContextEngine: option resolution', () => {
+  it('keeps the generic core transient read-back set compatible with the main branch', () => {
+    expect([...TRANSIENT_READ_TOOLS].sort()).toEqual(['get_turn_raw', 'open_library', 'read_archived_output'])
+  })
+
   it('applies documented defaults', () => {
     const resolved = resolveIndexContextOptions()
     expect(resolved.mode).toBe('freeze')
     expect(resolved.hotWindowTurns).toBe(4)
     expect(resolved.indexMaxChars).toBe(200)
-    expect(resolved.toolOutputMaxBytes).toBe(2048)
     expect(resolved.maxSessions).toBe(32)
   })
 
@@ -27,7 +30,6 @@ describe('IndexContextEngine: option resolution', () => {
     expect(() => resolveIndexContextOptions({ mode: 'weird' as never })).toThrow(/mode must be/)
     expect(() => resolveIndexContextOptions({ hotWindowTurns: 0 })).toThrow(/hotWindowTurns/)
     expect(() => resolveIndexContextOptions({ indexMaxChars: 4 })).toThrow(/indexMaxChars/)
-    expect(() => resolveIndexContextOptions({ toolOutputMaxBytes: 10 })).toThrow(/toolOutputMaxBytes/)
     expect(() => resolveIndexContextOptions({ maxSessions: 0 })).toThrow(/maxSessions/)
   })
 
@@ -46,7 +48,6 @@ describe('IndexContextEngine: option resolution', () => {
     expect(engine.hotWindowTurns).toBe(2)
     expect(engine.hotWindowCapacity).toBe(4)
     expect(engine.indexMaxChars).toBe(100)
-    expect(engine.toolOutputMaxBytes).toBe(2048)
 
     current = { mode: 'rolling', hotWindowTurns: 5, indexMaxChars: 300, maxSessions: 1 }
     expect(engine.mode).toBe('rolling')
@@ -384,100 +385,6 @@ describe('IndexContextEngine: Tier-2 libraries and open_library', () => {
       expect(weights).toContain('Turn 2 (被回读 2次)')
       expect(weights).toContain('Turn 1 (被回读 1次)')
       expect(weights.indexOf('Turn 2')).toBeLessThan(weights.indexOf('Turn 1'))
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-})
-
-describe('IndexContextEngine: tool output truncation to disk and archive reads', () => {
-  it('archives outputs larger than the threshold and keeps a compact placeholder', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({}, root)
-      const big = Array.from({ length: 120 }, (_, i) => `line ${i + 1}: ${'payload '.repeat(12)}`).join('\n')
-      expect(Buffer.byteLength(big, 'utf8')).toBeGreaterThan(2048)
-      const decision = await engine.ingestToolOutput('s-tool', { toolName: 'bash', callId: 'c1', text: big })
-      expect(decision.archived).toBe(true)
-      const archiveId = decision.archive?.archiveId
-      expect(archiveId).toMatch(/^arc_[a-f0-9]{12}_[a-f0-9]{6}$/)
-      expect(decision.content).toContain('archive_id=')
-      expect(decision.content).toContain(archiveId as string)
-      expect(decision.content).toContain(`bytes=${Buffer.byteLength(big, 'utf8')}`)
-      expect(decision.content).toContain('read_archived_output')
-      // The model-facing placeholder is drastically smaller than the original.
-      expect(Buffer.byteLength(decision.content, 'utf8')).toBeLessThan(2048)
-      // Full original text lives on disk, isolated per session.
-      expect(decision.archive?.path).toContain('s-tool')
-      const page = await engine.readArchivedOutput(archiveId as string, { offset: 1, limit: 4 })
-      expect(page?.page.totalLines).toBe(120)
-      expect(page?.page.returnedLines).toBe(4)
-      expect(page?.page.nextOffset).toBe(5)
-      expect(page?.text).toContain('line 1:')
-      expect(page?.meta.toolName).toBe('bash')
-      const tail = await engine.readArchivedOutput(archiveId as string, { offset: 119, limit: 10 })
-      expect(tail?.page.returnedLines).toBe(2)
-      expect(tail?.page.nextOffset).toBeNull()
-      const keyword = await engine.readArchivedOutput(archiveId as string, { keyword: 'line 42:' })
-      expect(keyword?.page.totalMatches).toBe(1)
-      expect(keyword?.page.text).toContain('line 42:')
-      expect(keyword?.page.text).toContain('42: line 42:') // 1-based original line number prefix
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-
-  it('leaves outputs at or under the threshold untouched', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({}, root)
-      const small = 'x'.repeat(2048)
-      const decision = await engine.ingestToolOutput('s', { toolName: 'read', callId: 'c1', text: small })
-      expect(decision.archived).toBe(false)
-      expect(decision.content).toBe(small)
-      expect(decision.archive).toBeUndefined()
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-
-  it('never archives transient read-back tools (no recursive archiving)', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({}, root)
-      for (const tool of TRANSIENT_READ_TOOLS) {
-        const text = 'y'.repeat(5000)
-        const decision = await engine.ingestToolOutput('s', { toolName: tool, callId: 'c1', text })
-        expect(decision.archived).toBe(false)
-        expect(decision.content).toBe(text)
-      }
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-
-  it('unknown archive ids and unsafe ids return undefined', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({}, root)
-      expect(await engine.readArchivedOutput('arc_000000000000_000000')).toBeUndefined()
-      expect(await engine.readArchivedOutput('../../etc/passwd')).toBeUndefined()
-      expect(await engine.readArchivedOutput('arc_zzzzzzzzzzzz_zzzzzz')).toBeUndefined()
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-
-  it('isolates archived payloads by session id on disk', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({}, root)
-      const first = await engine.ingestToolOutput('session/a', { toolName: 'bash', callId: 'c1', text: 'A'.repeat(3000) })
-      const second = await engine.ingestToolOutput('session/b', { toolName: 'bash', callId: 'c2', text: 'B'.repeat(3000) })
-      expect(first.archive?.path).not.toBe(second.archive?.path)
-      expect(engine.archive.sessionDir('session/a')).not.toBe(engine.archive.sessionDir('session/b'))
-      const page = await engine.readArchivedOutput(first.archive?.archiveId as string, { offset: 1, limit: 1 })
-      expect(page?.page.text).toBe('A'.repeat(3000))
     } finally {
       cleanupTempDir(root)
     }
@@ -828,44 +735,6 @@ describe('IndexContextEngine: backfill, library provenance, and snapshot hardeni
       const decision = engine.ingestTurn('s', makeRawTurn(8))
       expect(decision.turnIds).toEqual([1, 2, 3, 4, 5, 6])
       expect(engine.hotTurns('s')).toEqual([7, 8])
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-
-  it('never grows a small tool output into a larger archive placeholder', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({ toolOutputMaxBytes: 256, indexMaxChars: 120 }, root)
-      for (const size of [257, 300, 1000, 5000]) {
-        const text = 'x'.repeat(size)
-        const decision = await engine.ingestToolOutput('s', { toolName: 'very_long_tool_name_'.repeat(6), callId: `c${size}`, text })
-        if (decision.archived) {
-          expect(Buffer.byteLength(decision.content, 'utf8')).toBeLessThan(size)
-          expect(decision.archive).toBeDefined()
-        } else {
-          expect(decision.content).toBe(text)
-        }
-      }
-      const normal = newEngine({ toolOutputMaxBytes: 2048, indexMaxChars: 120 }, root)
-      const large = await normal.ingestToolOutput('s', { toolName: 'bash', callId: 'big', text: 'y'.repeat(5000) })
-      expect(large.archived).toBe(true)
-      expect(Buffer.byteLength(large.content, 'utf8')).toBeLessThanOrEqual(2048)
-      expect(large.content).toContain('Head preview:')
-    } finally {
-      cleanupTempDir(root)
-    }
-  })
-
-  it('scopes readArchivedOutput to the owning session when one is supplied', async () => {
-    const root = makeTempDir()
-    try {
-      const engine = newEngine({}, root)
-      const decision = await engine.ingestToolOutput('session-A', { toolName: 'bash', callId: 'c1', text: 'secret-A '.repeat(500) })
-      const archiveId = decision.archive?.archiveId as string
-      expect(await engine.readArchivedOutput(archiveId, { sessionId: 'session-B' })).toBeUndefined()
-      expect((await engine.readArchivedOutput(archiveId, { sessionId: 'session-A' }))?.page.archiveId).toBe(archiveId)
-      expect((await engine.readArchivedOutput(archiveId))?.page.archiveId).toBe(archiveId)
     } finally {
       cleanupTempDir(root)
     }

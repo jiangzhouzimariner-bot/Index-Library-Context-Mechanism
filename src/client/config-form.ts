@@ -23,6 +23,9 @@ export interface IndexContextSettings {
   maxSessions?: number
   librarySummaryProvider?: string
   librarySummaryModel?: string
+  fallbackOutputEnabled?: boolean
+  fallbackOutputMaxBytes?: number
+  fallbackSpillDirectory?: string
 }
 
 /** What the configuration page renders. */
@@ -34,6 +37,9 @@ export interface IndexContextFormState extends SettingsFormShell {
   maxSessions: SettingsFieldState
   librarySummaryProvider: SettingsFieldState
   librarySummaryModel: SettingsFieldState
+  fallbackOutputEnabled: SettingsFieldState
+  fallbackOutputMaxBytes: SettingsFieldState
+  fallbackSpillDirectory: SettingsFieldState
 }
 
 /** The registration-side face the configuration page's slot entry injects. */
@@ -80,6 +86,16 @@ const STRICT_GROUNDING_FIELD: SettingsFieldSpec = {
   },
 }
 
+const FALLBACK_OUTPUT_ENABLED_FIELD: SettingsFieldSpec = {
+  field: 'fallbackOutputEnabled',
+  format: value => typeof value === 'boolean' ? String(value) : 'true',
+  parse: (text) => {
+    if (text === 'true') return { kind: 'set', value: true }
+    if (text === 'false') return { kind: 'set', value: false }
+    return undefined
+  },
+}
+
 /** Bridges the `index-context` scope onto the configuration page's staged form. */
 export class IndexContextFormController {
   private readonly form: SettingsFormModel<IndexContextSettings>
@@ -95,6 +111,9 @@ export class IndexContextFormController {
       integerField('maxSessions', 1, 100000),
       settingsTextField('librarySummaryProvider'),
       settingsTextField('librarySummaryModel'),
+      FALLBACK_OUTPUT_ENABLED_FIELD,
+      integerField('fallbackOutputMaxBytes', 512, 16777216),
+      settingsTextField('fallbackSpillDirectory'),
     ]
     this.form = new SettingsFormModel<IndexContextSettings>(scope, specs)
     this.store = this.form.bind(() => this.projection())
@@ -110,6 +129,9 @@ export class IndexContextFormController {
       maxSessions: this.form.field('maxSessions'),
       librarySummaryProvider: this.form.field('librarySummaryProvider'),
       librarySummaryModel: this.form.field('librarySummaryModel'),
+      fallbackOutputEnabled: this.form.field('fallbackOutputEnabled'),
+      fallbackOutputMaxBytes: this.form.field('fallbackOutputMaxBytes'),
+      fallbackSpillDirectory: this.form.field('fallbackSpillDirectory'),
     }
   }
 

@@ -1,20 +1,25 @@
 /**
- * Configuration page for the `plugins.bundle.config` slot (keyed by package
- * name `dsh-plugin-index-context`): the index and compaction settings of the
- * Host's `index-context` namespace.
+ * Configuration form for the `index-context` namespace, rendered both on the
+ * dsh Plugins page (`plugins.bundle.config`) and as a Settings section
+ * (`settings.section`).
  */
 
 import { useCallback } from 'react'
 import type { ChangeEvent, ReactElement } from 'react'
 import type {} from '@deepseek-ai/dsh-client-ui-plugin-manager/client'
+import type {} from '@deepseek-ai/dsh-client-ui-settings/client'
 import { SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-client-ui-primitives/client'
-import type { InjectFace, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
+import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { IndexContextFormFace } from './config-form.ts'
 
 /** Props the renderer binds for the index-context configuration page. */
-export type ConfigPageProps = PropsRuntime<'plugins.bundle.config'> & InjectFace<IndexContextFormFace>
+export type ConfigPageProps = InjectFace<IndexContextFormFace> & {
+  /** Present on the Plugins page; omitted by the Settings section entry. */
+  readonly view?: 'summary' | 'page'
+}
 
 const STYLES = `
+.ic-cfg-title { margin: 8px 0 4px; font-size: 18px; line-height: 28px; font-weight: 500; color: var(--dsw-alias-label-primary); }
 .ic-cfg-field { display: flex; flex-direction: column; gap: 6px; padding: 12px 0; border-top: 0.5px solid var(--dsw-alias-border-l2); }
 .ic-cfg-field:first-child { border-top: none; padding-top: 0; }
 .ic-cfg-head { display: flex; align-items: center; gap: 8px; }
@@ -57,11 +62,20 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
   const resetSummaryProvider = useCallback((): void => { resetField('librarySummaryProvider') }, [resetField])
   const editSummaryModel = useCallback((text: string): void => { edit('librarySummaryModel', text) }, [edit])
   const resetSummaryModel = useCallback((): void => { resetField('librarySummaryModel') }, [resetField])
+  const toggleFallbackOutput = useCallback((next: boolean): void => {
+    edit('fallbackOutputEnabled', next ? 'true' : 'false')
+  }, [edit])
+  const resetFallbackOutput = useCallback((): void => { resetField('fallbackOutputEnabled') }, [resetField])
+  const editFallbackMaxBytes = useCallback((text: string): void => { edit('fallbackOutputMaxBytes', text) }, [edit])
+  const resetFallbackMaxBytes = useCallback((): void => { resetField('fallbackOutputMaxBytes') }, [resetField])
+  const editFallbackDirectory = useCallback((text: string): void => { edit('fallbackSpillDirectory', text) }, [edit])
+  const resetFallbackDirectory = useCallback((): void => { resetField('fallbackSpillDirectory') }, [resetField])
   if (props.view === 'summary') return <>索引与压缩配置</>
   const disabled = !state.writable
   return (
     <>
       <style>{STYLES}</style>
+      {props.view === undefined && <h2 className="ic-cfg-title">索引库配置</h2>}
       <SettingsForm
         labels={{ unavailable: '配置不可用', readOnly: '配置只读', saveFailed: '保存失败', save: '保存', saving: '保存中…' }}
         state={state}
@@ -93,8 +107,8 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
 
         <SettingsValueField
           id="index-context-hot-window"
-          label="热窗口轮数"
-          hint="轮换预备压缩每次处理 n 轮，窗口最多 2n 轮。"
+          label="轮换预备压缩轮数（n）"
+          hint="每批将最早 n 轮预备压缩为不可变摘要，热窗口最多保留 2n 轮；逐轮滚动模式下热窗口保留 n 轮。"
           numeric
           overriddenLabel="已覆盖"
           resetLabel="恢复"
@@ -107,8 +121,8 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
 
         <SettingsValueField
           id="index-context-max-chars"
-          label="索引字数上限"
-          hint="单条轮索引与库索引的字符上限。"
+          label="摘要字数上限"
+          hint="单条轮摘要（Tier-1）与库索引摘要（Tier-2）的字符上限。"
           numeric
           overriddenLabel="已覆盖"
           resetLabel="恢复"
@@ -180,6 +194,55 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
           {...state.librarySummaryModel}
           onEdit={editSummaryModel}
           onReset={resetSummaryModel}
+        />
+
+        <div className="ic-cfg-field">
+          <div className="ic-cfg-head">
+            <span className="ic-cfg-label">非原生工具输出兜底</span>
+            {state.fallbackOutputEnabled.overridden && (
+              <>
+                <span className="ic-cfg-badge">已覆盖</span>
+                <button type="button" className="ic-cfg-reset" disabled={disabled} onClick={resetFallbackOutput}>恢复</button>
+              </>
+            )}
+          </div>
+          <div className="ic-cfg-switch">
+            <Switch
+              checked={state.fallbackOutputEnabled.text !== 'false'}
+              onChange={toggleFallbackOutput}
+              label="非原生工具输出兜底"
+              disabled={disabled}
+            />
+          </div>
+          <p className="ic-cfg-hint">DSH 内置 bash、read、web_fetch 等原样放行；仅对没有原生截断或 spill 能力的自定义 / MCP 工具生效。</p>
+        </div>
+
+        <SettingsValueField
+          id="index-context-fallback-max-bytes"
+          label="兜底阈值（UTF-8 字节）"
+          hint="非原生工具文本输出超过此值时写入 spill 文件，占位只带文件路径与首尾预览，由 DSH 原生 read 按 offset/limit 回读。默认 65536（64 KiB）。"
+          numeric
+          overriddenLabel="已覆盖"
+          resetLabel="恢复"
+          invalidLabel="格式无效"
+          disabled={disabled}
+          {...state.fallbackOutputMaxBytes}
+          onEdit={editFallbackMaxBytes}
+          onReset={resetFallbackMaxBytes}
+        />
+
+        <SettingsValueField
+          id="index-context-fallback-directory"
+          label="兜底 spill 目录"
+          placeholder="跟随 DSH_HOME"
+          hint="仅在未挂载 DSH 原生 spillStore 时使用；留空为 $DSH_HOME/plugins/index-context/spills。"
+          overriddenLabel="已覆盖"
+          resetLabel="恢复"
+          invalidLabel="格式无效"
+          disabled={disabled}
+          {...state.fallbackSpillDirectory}
+          onEdit={editFallbackDirectory}
+          onReset={resetFallbackDirectory}
         />
       </SettingsForm>
     </>

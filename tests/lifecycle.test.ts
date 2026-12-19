@@ -6,7 +6,7 @@
  *   indexMaxChars=200, strictGrounding=true) and validation errors;
  * - loading through a real Cordis context with the real dsh services;
  * - system prompt section (`<turn_index>` contract + strict grounding);
- * - tool registration (`open_library`, `get_turn_raw`, `read_archived_output`);
+ * - tool registration (only `open_library` and `get_turn_raw`);
  * - `ctx.compaction` service registration and backend replacement;
  * - configuration hot-update via `fiber.update` (new prompt budget, new compaction
  *   options, same tools/projections, no duplicates);
@@ -56,7 +56,7 @@ describe('plugin lifecycle: exports and Config schema', () => {
     expect(typeof plugin.Config).toBe('function')
   })
 
-  it('Config applies documented defaults: mode=freeze, hotWindowTurns=4, indexMaxChars=200, strictGrounding=true, maxSessions=32', () => {
+  it('Config applies documented defaults including the non-native output fallback knobs', () => {
     const defaults = ConfigSchema({})
     expect(plainConfig(defaults)).toEqual({
       mode: 'freeze',
@@ -66,12 +66,15 @@ describe('plugin lifecycle: exports and Config schema', () => {
       maxSessions: 32,
       librarySummaryProvider: undefined,
       librarySummaryModel: undefined,
+      fallbackOutputEnabled: true,
+      fallbackOutputMaxBytes: 65536,
+      fallbackSpillDirectory: undefined,
     })
     // Every field is a live reference so settings edits apply without remounting.
     for (const value of Object.values(defaults)) expect(typeof (value as { get?: unknown }).get).toBe('function')
     // Every field carries schemastery's volatile meta so dsh-settings exposes it as a form.
     const dict = (ConfigSchema as unknown as { dict: Record<string, { meta: { volatile?: boolean } }> }).dict
-    for (const key of ['mode', 'hotWindowTurns', 'indexMaxChars', 'strictGrounding', 'maxSessions', 'librarySummaryProvider', 'librarySummaryModel']) {
+    for (const key of ['mode', 'hotWindowTurns', 'indexMaxChars', 'strictGrounding', 'maxSessions', 'librarySummaryProvider', 'librarySummaryModel', 'fallbackOutputEnabled', 'fallbackOutputMaxBytes', 'fallbackSpillDirectory']) {
       expect(dict[key]?.meta.volatile, `${key} must be volatile`).toBe(true)
     }
   })
@@ -85,6 +88,9 @@ describe('plugin lifecycle: exports and Config schema', () => {
       maxSessions: 8,
       librarySummaryProvider: 'summary-provider',
       librarySummaryModel: 'summary-model',
+      fallbackOutputEnabled: false,
+      fallbackOutputMaxBytes: 4096,
+      fallbackSpillDirectory: 'custom-spills',
     })
     expect(plainConfig(resolved)).toEqual({
       mode: 'rolling',
@@ -94,6 +100,9 @@ describe('plugin lifecycle: exports and Config schema', () => {
       maxSessions: 8,
       librarySummaryProvider: 'summary-provider',
       librarySummaryModel: 'summary-model',
+      fallbackOutputEnabled: false,
+      fallbackOutputMaxBytes: 4096,
+      fallbackSpillDirectory: 'custom-spills',
     })
   })
 
@@ -102,11 +111,13 @@ describe('plugin lifecycle: exports and Config schema', () => {
     expect(() => ConfigSchema({ hotWindowTurns: 1.5 })).toThrow()
     expect(() => ConfigSchema({ indexMaxChars: 8 })).toThrow()
     expect(() => ConfigSchema({ hotWindowTurns: 0 })).toThrow()
+    expect(() => ConfigSchema({ fallbackOutputMaxBytes: 511 })).toThrow()
+    expect(() => ConfigSchema({ fallbackOutputMaxBytes: 16 * 1024 * 1024 + 1 })).toThrow()
   })
 })
 
 describe('plugin lifecycle: load with real dsh services', () => {
-  it('registers ctx.compaction, the three tools, and the system prompt section', async () => {
+  it('registers ctx.compaction, exactly two model tools, and the system prompt section', async () => {
     const harness = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 4, indexMaxChars: 200 }, { sessionId: 'life-session' })
     harnesses.push(harness)
     const { ctx } = harness
@@ -122,9 +133,9 @@ describe('plugin lifecycle: load with real dsh services', () => {
     expect(compaction.currentOptions.hotWindowTurns).toBe(4)
     expect(compaction.currentOptions.indexMaxChars).toBe(200)
 
-    // The three retrieval tools are registered on the real tool registry.
+    // Only the two retrieval tools are registered on the real tool registry.
     const names = ctx.tools.getAll().map(tool => tool.name).sort()
-    expect(names).toEqual(['get_turn_raw', 'open_library', 'read_archived_output'])
+    expect(names).toEqual(['get_turn_raw', 'open_library'])
 
     // The system prompt section carries the <turn_index> contract and grounding rule.
     const assembly = await ctx.systemPrompt.assemble({})
@@ -135,7 +146,7 @@ describe('plugin lifecycle: load with real dsh services', () => {
     expect(section?.text).toContain('Strict Grounding Rule')
     expect(section?.text).toContain('open_library')
     expect(section?.text).toContain('get_turn_raw')
-    expect(section?.text).toContain('read_archived_output')
+    expect(section?.text).not.toContain('read_archived_output')
     // The contract must be the final content of the turn.
     expect(section?.text).toContain('final content of the turn')
   })
@@ -155,7 +166,7 @@ describe('plugin lifecycle: load with real dsh services', () => {
     const harness = await mountHarness(plugin, {}, { sessionId: 'schema-session' })
     harnesses.push(harness)
     const { ctx } = harness
-    for (const name of ['open_library', 'get_turn_raw', 'read_archived_output']) {
+    for (const name of ['open_library', 'get_turn_raw']) {
       const def = ctx.tools.get(name)
       expect(def, `tool ${name}`).toBeDefined()
       expect(def?.description.length).toBeGreaterThan(30)
@@ -178,8 +189,9 @@ describe('plugin lifecycle: load with real dsh services', () => {
     // `limit` stays an internal bound, never a model-facing knob.
     expect(rawParams).toContain('"offset"')
     expect(rawParams).not.toContain('limit')
-    const archive = ctx.tools.get('read_archived_output')
-    expect(JSON.stringify(archive?.parameters)).toContain('archive_id')
+    // The former compatibility-layer reader must not exist as a model tool.
+    expect(ctx.tools.get('read_archived_output')).toBeUndefined()
+    expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library'])
   })
 })
 
@@ -234,7 +246,7 @@ describe('plugin lifecycle: config hot-update via fiber.update', () => {
     expect(compaction.currentOptions.indexMaxChars).toBe(64)
 
     // No duplicated tools or prompt sections after reload.
-    expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library', 'read_archived_output'])
+    expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library'])
     const sections = (await ctx.systemPrompt.assemble({})).sections.filter(item => item.name === PROMPT_SECTION_NAME)
     expect(sections).toHaveLength(1)
 
@@ -315,7 +327,7 @@ describe('plugin lifecycle: unload cleanup leaves no residue', () => {
     const again = ctx.plugin(plugin as never, { mode: 'freeze', hotWindowTurns: 2 } as never)
     await again
     expect(ctx.get('compaction')).toBeDefined()
-    expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library', 'read_archived_output'])
+    expect(ctx.tools.getAll().map(tool => tool.name).sort()).toEqual(['get_turn_raw', 'open_library'])
     const section = (await ctx.systemPrompt.assemble({})).sections.find(item => item.name === PROMPT_SECTION_NAME)
     expect(section).toBeDefined()
     await (again as unknown as { dispose(): Promise<void> }).dispose()

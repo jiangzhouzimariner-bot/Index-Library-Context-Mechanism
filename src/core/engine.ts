@@ -687,6 +687,9 @@ export class IndexContextEngine {
   /**
    * Intercept one tool output: archive it to disk when it exceeds `toolOutputMaxBytes`.
    * Built-in transient read tools are exempt to avoid recursive archiving.
+   *
+   * Legacy/compatibility API retained for backwards compatibility with generic
+   * (non-DSH) hosts. Hosts with native output management do not call it.
    * @param sessionId - owning session.
    * @param input - tool name, call id, and complete output text.
    * @returns whether it was archived and the model-facing content to keep.
@@ -747,6 +750,9 @@ export class IndexContextEngine {
 
   /**
    * Read a paginated slice of one archived tool output.
+   *
+   * Legacy/compatibility API paired with {@link ingestToolOutput}; retained for
+   * backwards compatibility. DSH hosts use the native `read` tool instead.
    * @param archiveId - archive reference.
    * @param options - 1-based line offset, line limit, and optional keyword filter.
    * @returns model-facing page text and page metadata, or undefined when unknown.

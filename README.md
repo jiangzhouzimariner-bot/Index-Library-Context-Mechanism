@@ -4,7 +4,8 @@
 替代破坏性的整段 LLM 压缩。每轮离开热窗口后成为 **一级不可变单轮摘要（Tier-1）**，严格追加在上一批
 之后，前缀 KV Cache 稳定命中；撞线兜底时，早先的一级摘要结合磁盘上的 `recall_count` 压成 **一个
 二级库（Tier-2）**，被中断的开放轮次则把它的 Tier-1 摘要保留在常驻 checkpoint 里。所有原始轮次留在
-冷账本里零丢失，通过三个瞬态检索工具按需回读。
+冷账本里零丢失，通过 `open_library` / `get_turn_raw` 两个瞬态检索工具按需回读；
+工具的大输出优先交给 DSH 原生截断、分页与 spill，只有非原生工具才走一层很薄的按需兜底。
 
 `dsh plugin add` · Apache-2.0 · Cordis 插件 · GitHub topic `dsh-plugin`
 
@@ -18,17 +19,30 @@
 2. **`ephemeral` 瞬态分页读取** —— 回读结果只在当前这一轮可见，下一轮立刻折叠成极简占位，
    因此「检索」不会永久抬高上下文。
 
-**dsh 默认的工具层这两点都没有。** 本插件携带一层面向 dsh 的**兼容保护层**，并在所有相关位置明确
-标注：
+**For-DSH 的适配立场：DSH 原生优先 + 非原生工具按需兜底。** 这是针对热门 harness 提供更适合的适配方案，
+不再用插件层的统一小阈值去覆盖 DSH 原生工具自己的更大限制。DSH 0.3.0-rc.3 的原生工具已经自带部分
+输出管理能力，以下默认值均按其 `node_modules` 源码核对：
 
-| 原语 | 本插件的模拟方式 | 残留差距 |
+| 原生能力 | 实际实现与默认值 | 路径 / 提示规则 |
 | --- | --- | --- |
-| 工具大输出落盘 | 通过 `tools/post-execute` waterfall 拦截：除检索工具外，超过 **2 KiB** 的输出写入磁盘，回给模型一个带首尾预览的紧凑占位；`read_archived_output` 负责分页回读 | 占位仍带约 1.6 KiB 首尾预览，超大输出仍会占一点上下文 |
-| `ephemeral` 瞬态回读 | `open_library` / `get_turn_raw` / `read_archived_output` 的结果在**下一轮**被折叠成占位 | 完整一页会存活一轮，且模型可以重复读取 |
+| `bash` / `pwsh` | `dsh-bash-local` 默认 `maxOutputBytes = 64e3`（每流约 64 kB，内存只保留有界尾部）；超过后把完整流写入 spill，`maxSpillBytes` 默认 `64 * 1024 * 1024`（每流 64 MiB，超出上限则不再保留 spill） | OS 临时目录下私有 `dsh-subprocess-*` 根，文件名形如 `dsh-subprocess-<pid>-<计数>-<随机>-<流标签>.log`（流标签为 stdout 或 stderr）；结果尾部附 `[output truncated; full output: <路径>]`，后台任务丢失内存输出时也给 spill 路径 |
+| `read` | `dsh-tool-fs` 默认 `readLimit = 2000` 行、`readMaxBytes = 50 * 1024`（50 KiB）、`readMaxLineLength = 2000` 字符、`readStreamMinSize = 10 MiB`；原生支持 `offset` / `limit` 行窗口 | 撞到单次字节上限时在结果末尾打印 `(Output capped. Showing lines a-b. Use offset=c to continue.)`；同一路径可继续翻页 |
+| `web_fetch` | `dsh-tool-web` 的渲染输出由 `fetchMaxOutputChars` 封顶，默认 `200000` 字符；抓取提供方自身的正文上限更低，超限时结果带 `truncated` | 截断由 web 工具自己完成，不经插件落盘 |
+| 其他原生有界工具 | `grep` / `glob`（fs-search）、`job_output`（有界环 + spill 路径）、`terminal_read`、会话检索等各自限制或分页输出 | 它们的结果都由原生工具自己负责 |
+| 原生通用 spill 策略 | `dsh-base` 默认同时挂载 `dsh-spill-local` 与 `dsh-spill-policy`，超过 token 预算的任意工具结果由 DSH 自己写成「预览 + 原生路径」 | `spill-policy` 默认 `maxInlineTokens: 12500`；本地后端写入 OS 临时目录下私有 `dsh-spill-*` 根、`session-<sha256(sessionId) 前 12 位>/<随机>-<安全化文件名>`，返回 `Use read with offset/limit, or grep this path to search within it.` |
 
-**结论：** 对于「普通对话 + 正常尺寸工具调用」的长会话，本机制表现良好。但若代理**频繁读取超大文件、
-打印巨型日志、粘贴海量终端输出**，仍**可能几轮内撑爆上下文** —— 因为单轮就可能超过整个热窗口，
-折叠还没来得及发生。
+本插件据此只保留两层职责：
+
+| 原语 | For-DSH 的处理方式 | 说明 |
+| --- | --- | --- |
+| 原生工具输出 | `tools/post-execute` **原样放行** `bash`、`pwsh`、`read`、`read_image`、`web_fetch`、`web_search`、`grep`、`glob`、`job_output`、`terminal_read`、`run_code` 与会话检索工具；不覆盖其尾部、上限或原生 spill 路径 | 模型看到原始原生结果，并按原生提示用 `read` 的 `offset` / `limit` 回读 |
+| 非原生工具输出 | 只对没有原生输出管理能力的自定义 / MCP 工具做**可选、可配置的薄兜底**：本机文本结果超过 `fallbackOutputMaxBytes`（默认 `65536` 字节，即 64 KiB）时，完整写入 spill 文件，模型只看到文件路径与首尾预览 | 挂载了 DSH `ctx.spillStore` 时优先调用原生 `saveText()`；否则写到插件私有 spill 目录。占位不使用 `archive_id`，也**没有**插件自定义读取工具，模型直接用 DSH 原生 `read` 按 `offset` / `limit` 回读；写入失败则保持原文 |
+| `ephemeral` 瞬态回读 | 只折叠插件自己的 `open_library` / `get_turn_raw` 两个检索工具：结果在**下一轮** pre-step 折叠成占位 | 不替换任何原生工具的结果 |
+
+**结论：** 对于「普通对话 + 正常尺寸工具调用」的长会话，本机制表现良好。但原生工具的上限并不是「无限小」——
+`bash` 每流仍可能在内存中保留约 64 kB 尾部，`read` 单次仍可能返回约 50 KiB，巨型输出本身也仍要先由工具写盘。
+若代理**频繁读取超大文件、打印巨型日志、粘贴海量终端输出**，单轮仍可能推高上下文甚至撑爆窗口；插件不再用
+统一小阈值截断原生结果来掩盖这一点。
 
 在这种负载下 **轮换预备压缩路径根本走不到**：provider 溢出会在轮内触发，`agent/request-error` 处理会把
 未结束的轮次采纳、把更早的轮次压成一个库、保留被中断轮次的 Tier-1 摘要、用单个 checkpoint 替换前缀
@@ -39,11 +53,14 @@
 
 - 调小 `hotWindowTurns`，让 `2n` 轮能放进窗口（例如对很大的开发轮次用 `1`–`2`）；
 - 调小 `indexMaxChars`，让摘要更便宜；
-- 让单次工具输出保持小体积（分页读取、grep 类工具、`read_archived_output` 翻页），而不是整文件倾倒；
+- 让单次工具输出保持小体积（原生 `read` 的 `offset` / `limit` 分页、`grep` / `glob` 定位、按原生 spill 路径分段回读），而不是整文件倾倒；
+- 如确有非原生大输出工具，按需调整 `fallbackOutputMaxBytes`，或用 `fallbackOutputEnabled: false` 完全关闭兜底；
 - 真的溢出时，provider-error 处理会把日志里仍在上下文的内容全部采纳，把更早的轮次压成一个库并保留
   被中断轮次的 Tier-1 摘要，返回 `retry`，是可恢复事件。
 
-`src/core` 这一层**零 Cordis / dsh 运行时依赖**，可移植到具备上述两个原语的 Harness。
+`src/core` 这一层**零 Cordis / dsh 运行时依赖**，保持 host-agnostic 并与通用 `main` 分支保持 core parity。
+核心为通用宿主保留的旧工具输出归档 API（含 `toolOutputMaxBytes` 等）仅作向后兼容，DSH 适配器不调用它们；
+For-DSH 原生优先策略全部在 `src/plugin` 适配层、配置、测试与本 README 中实现。
 
 ---
 
@@ -71,10 +88,12 @@
 - **轻对话与对话都按每轮一次请求建模** —— 100 轮 = 100 次请求 —— 因为它们都没有按步的工具调用循环。
   **常规开发与极限仍是 100 轮 × 100 步** = 10,000 次请求，每步一次请求。
 - **轮换预备压缩（`mode: freeze`），`hotWindowTurns: 4`**（热窗口容量 `2n = 8` 轮，第 8 轮结束
-  首次预备压缩），
-  **`indexMaxChars: 200`**，工具输出保护阈值 **2 KiB**（占位约 1.6 KiB ≈ 0.4k tokens）。
-- 每轮内容按进入上下文的可见 token 计；模型输出留在上下文里。落盘读取（`open_library` /
-  `get_turn_raw` / `read_archived_output`）是**瞬态**的：在发起它的那一轮可见，到下一轮 pre-step
+  首次预备压缩），**`indexMaxChars: 200`**。
+- **场景口径说明：** 下面的表是固定配置下的**机制分析模型**，沿用统一工具输出负载与折叠占位的简化假设，
+  只用于比较两级索引库与传统整段 LLM 压缩的 token / 缓存走势；它**不是** DSH 0.3.0-rc.3 原生工具上限的
+  实测，也不表示本插件会统一截断工具输出。工具可见负载按既定 token 数计，落盘读取的折叠占位约 0.4k tokens。
+- 每轮内容按进入上下文的可见 token 计；模型输出留在上下文里。插件检索回读（`open_library` /
+  `get_turn_raw`）是**瞬态**的：在发起它的那一轮可见，到下一轮 pre-step
   折叠成紧凑占位。按步建模的两个情景里，这次折叠均匀分散在该轮 100 步中；轻对话与对话里则落在
   下一轮的唯一一次请求上。「净增」是折叠后每轮的上下文增长。
 - 前缀缓存命中 = 与上一次请求 prompt 的最长公共前缀（理想前缀缓存）。等效计费按缓存命中
@@ -204,6 +223,8 @@
 
 ### 两级目录（严禁搞反）
 
+**说明：独立的逐轮总结模型机制目前尚未实现，因此轮次索引（Tier-1）由主模型在回复末尾通过 `<turn_index>` 自行总结生成。**
+
 - **一级 Tier-1 —— 不可变单轮摘要。** 每轮由主模型在回复末尾通过 `<turn_index>` 标签自写
   （缺失时走确定性兜底提取器；溢出时被恢复的未结束轮次，其兜底摘要末尾带
   `(turn was interrupted before it finished)` 标记）。摘要的**第一个 token
@@ -295,17 +316,32 @@
    预备压缩成一级摘要（其兜底摘要带 `(turn was interrupted before it finished)`），其余常驻在
    checkpoint 里，更早的轮次则进入库中，然后再重试。
 
-### 工具输出保护与瞬态回读
+### 工具输出保护与瞬态回读（DSH 原生优先 + 非原生按需兜底）
 
-- **输出保护。** `tools/post-execute` waterfall 把超过 **2 KiB** 的非检索工具输出写入磁盘，并返回
-  带首尾预览的紧凑占位（约 1.6 KiB）；完整输出逐字节保存在磁盘上，模型需要时通过
-  `read_archived_output` 分页回读。内置检索工具豁免该保护，避免递归归档。
-- **瞬态回读。** `open_library`、`get_turn_raw`、`read_archived_output` 的结果在本轮连续推理期间
-  完整保留；到下一轮 `agent/pre-step` 时通过 `SurfaceOp` 替换成紧凑占位，同时保持 `tool_call`
-  配对；原始记录留在 append-only 日志中。只有 `get_turn_raw` 会累加 `recall_count`，
-  `open_library` 不会。
+- **原生工具原样放行。** `tools/post-execute` 处理器先让后续策略与原生执行完成；对 DSH 内置且自带
+  截断 / 分页 / spill 的工具直接返回 `accept`，不追加 `content` 覆盖。`bash` / `pwsh` 的有界尾部与
+  `[output truncated; full output: <路径>]`、`read` 的 `(Output capped. … Use offset=…)` 与
+  `web_fetch` 自己的截断结果会逐字进入 `tool/result` 事件，模型看到的就是原生结果和原生 spill 路径。
+  DSH 默认挂载的 `dsh-spill-policy` 若已把某个结果包成原生 notice（含 `Full formatted result stored at:`），
+  插件也识别并放行，不二次包装。
+- **非原生薄兜底。** 只处理**没有**原生输出管理能力的自定义工具 / MCP 工具的本机纯文本结果，且必须超过
+  `fallbackOutputMaxBytes`（默认 `65536` 字节 = 64 KiB）。非本机执行目标（`exec.host`）、混合 / 图片结果、
+  插件自己的检索工具一律不拦截。挂载了 DSH 原生 `ctx.spillStore` 时优先调用 `saveText({ owner, source, suggestedName, content })`，
+  使用它返回的 `locator` 与 `retrievalHint`；未挂载时才写到
+  `$DSH_HOME/plugins/index-context/spills/<session-segment>/<安全化工具名>-<随机>.txt`（可用 `fallbackSpillDirectory` 改根目录）。
+  写本地文件前会通过 `ctx.fs.processPathFromHostPath()` 映射成 native `read` 可寻址的路径；映射失败、磁盘写失败或
+  `saveText` 拒绝时都记录 warning 并保留原始输出，工具调用不会因此报错。
+- **占位只给路径与首尾预览。** 形如 `[tool output spilled: tool=…; bytes=…; lines=…]`，后接
+  `Full output file: <路径>`、首尾 UTF-8 安全预览（总预览默认不超过 4 KiB，且整个占位保证小于原文）。
+  模型使用 DSH 原生 `read` 的 `offset` / `limit` 回读完整文件。这里没有 `archive_id`、没有额外归档索引，
+  也没有任何插件自定义读取工具。
+- **瞬态回读。** 只有插件自己的 `open_library`、`get_turn_raw` 的结果在本轮连续推理期间完整保留；
+  到下一轮 `agent/pre-step` 时通过官方 `compaction/prune` + `SurfaceOp` 替换成紧凑占位，同时保持 `tool_call`
+  配对；原始记录留在 append-only 日志中。只有 `get_turn_raw` 会累加 `recall_count`，`open_library` 不会。
+  原生 `read` 读取 spill 文件返回的是普通原生工具结果，不在这两个瞬态工具之列。
 - **缓存影响。** 折叠是一次表面前缀替换，因此从第一个被折叠的结果开始（上一轮的尾部）前缀缓存失效；
-  之前的内容 —— 系统提示、工具定义、更早的 checkpoint 字节 —— 仍然命中缓存。
+  之前的内容 —— 系统提示、工具定义、更早的 checkpoint 字节 —— 仍然命中缓存。非原生兜底一旦触发，也会在
+  该 `tool/result` 处改变模型可见内容，与 DSH 原生 spill 策略触发的效果同类。
 
 ---
 
@@ -379,7 +415,9 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 2. `/compact` 应把历史折叠成一个带 `<library_index>` 行的 `<index_context_checkpoint>` 块，而不是
    LLM 撰写的摘要；
 3. 追问一个旧轮次里的细节：代理应调用 `open_library` / `get_turn_raw`，而不是猜；
-4. 工具列表里应出现 `open_library`、`get_turn_raw`、`read_archived_output`。
+4. 工具列表里由插件新增的模型工具**只有** `open_library`、`get_turn_raw` 两个（其余是 DSH 原生工具）。
+5. 如需验证非原生兜底，用一个自定义或 MCP 文本工具返回超过 `fallbackOutputMaxBytes` 的输出，应看到
+   `[tool output spilled: … ]` 占位与 `Full output file:` 路径；再调用原生 `read` 并带 `offset` / `limit` 即可逐页读回。
 
 ---
 
@@ -394,26 +432,32 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | `maxSessions` | 整数 1–100000 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
 | `librarySummaryProvider` | 字符串 | 未设置 | 压库时写入 Tier-2 库索引的那次辅助模型调用所用的 provider；留空跟随会话当前路由的 provider（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryModel` 相互独立覆盖 |
 | `librarySummaryModel` | 字符串 | 未设置 | 同一次 Tier-2 库索引调用所用的模型 id；留空跟随会话当前路由的模型（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryProvider` 相互独立覆盖 |
+| `fallbackOutputEnabled` | 布尔 | `true` | 是否启用**仅针对非原生工具**（自定义 / MCP）的薄输出兜底。DSH 内置 bash、read、web_fetch 等永远不受它影响；设为 `false` 时完全不拦截非原生结果 |
+| `fallbackOutputMaxBytes` | 整数 512–16777216 | `65536` | 非原生本机纯文本结果的 UTF-8 字节阈值（默认 64 KiB）。严格大于该值才写入 spill 文件并替换为「路径 + 首尾预览」；原生工具不读取此阈值 |
+| `fallbackSpillDirectory` | 字符串 | 未设置 | 未挂载 DSH `ctx.spillStore` 时插件自己写兜底文件的根目录；留空为 `$DSH_HOME/plugins/index-context/spills`（或 `~/.dsh/plugins/index-context/spills`）。挂载了原生 spill 后端时由 DSH 后端决定路径，此字段不参与 |
 
-内部常量（不在插件 Config 中暴露）：DSH 兼容层工具输出落盘阈值 **2 KiB**（引擎选项
-`toolOutputMaxBytes` 仍可覆盖）。Config schema 与引擎校验使用同一组上下界；配置表单也会拒绝
-超出上界的整数，避免保存一个在读取时才抛错的值。
+三个兜底字段与其它配置一样都是 volatile，保存后立即生效。上限 / 下界由 Config schema 校验，配置表单也
+拒绝越界整数。核心通用引擎仍为旧宿主保留 `toolOutputMaxBytes` 等兼容参数（保持 `main` 分支的 core parity
+与 API 向后兼容），但 For-DSH 适配器不读取、不依赖这套旧归档阈值，也不会用它改写任何结果。
 
 ### 在 dsh 界面中配置
 
-在 dsh web/desktop 界面打开 **插件** 页并进入 `dsh-plugin-index-context`。配置表单可编辑
-全部七个字段（`mode`、`hotWindowTurns`、`indexMaxChars`、`strictGrounding`、`maxSessions`、
-`librarySummaryProvider`、`librarySummaryModel`），保存后写入 profile patch（Host settings 服务，
+在 dsh web/desktop 界面的 **设置 → 索引库**，或 **插件** 页进入 `dsh-plugin-index-context`，都可打开
+同一份配置表单。表单可编辑全部十个字段（`mode`、`hotWindowTurns`、`indexMaxChars`、`strictGrounding`、
+`maxSessions`、`librarySummaryProvider`、`librarySummaryModel`、`fallbackOutputEnabled`、
+`fallbackOutputMaxBytes`、`fallbackSpillDirectory`），保存后写入 profile patch（Host settings 服务，
 命名空间 `index-context`）。只有点**保存**才会写入 —— 离开页面会丢弃未保存的修改；**重置**恢复
-继承值 / schema 默认值。Config 字段均为 volatile，保存后立即在运行中的插件上生效，无需重启会话
-或重新加载插件；系统提示文本、热窗口、索引字符上限与库摘要模型都读取当前值。手工编辑 profile
-的 `cordis.patch.yml` 仍然有效。
+继承值 / schema 默认值。Config 字段均为 volatile，保存后立即在运行中的插件上生效，无需重启会话或
+重新加载插件；系统提示文本、轮换预备压缩轮数（n）、摘要字数上限、库摘要模型与非原生兜底开关 / 阈值 /
+目录都读取当前值。手工编辑 profile 的 `cordis.patch.yml` 仍然有效。
 
 ### 索引库视图
 
 在对话中打开 **索引库** 标签页。左侧是上下文组成圆环、占用率与实时统计；右侧是索引树 ——
 每个二级库带着 `索引全文` 与折进去的 `轮索引`，同级还有常驻 `轮索引` 与 `热窗口`。展开库或
-轮次，可在固定高度、可滚动的窗口里查看索引全文、按需加载的上下文与落盘工具输出。
+轮次，可在固定高度、可滚动的窗口里查看索引全文与按需加载的上下文。归档区域仅作**历史兼容展示**：
+能看到旧版本写下的 `archive_id` 归档，但当前原生优先流程不再产生新的归档项；新兜底 spill 文件也不
+回填该区域，直接按其占位里的路径用 DSH 原生 `read` 打开即可。
 
 ![索引库视图（示意数据）](docs/context-view.png)
 
@@ -421,16 +465,18 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 
 ## 模型可见的工具
 
+插件通过 `ctx.tools.register()` 注册的模型工具**只有下面两个**。读取大输出不是插件工具：原生 `bash` /
+`pwsh` 的 spill 路径和非原生兜底写出的普通文件都由 DSH 原生 `read` 的 `offset` / `limit` 读取。
+
 | 工具 | 参数 | 作用 |
 | --- | --- | --- |
 | `open_library` | `library_id`（必填） | 展开指定 Tier-2 库内的全部 Tier-1 单轮摘要，按回读次数从高到低排序 |
 | `get_turn_raw` | `turn_id`（必填）、`offset?`（上一页打印的续读行号） | 读取某一轮的冷账本原始记录；并累加该轮磁盘上的 `recall_count` |
-| `read_archived_output` | `archive_id`（必填），可选 `offset` / `limit` / `keyword` | **DSH 兼容保护层** —— 分页读取已落盘的巨型工具输出 |
 
 两个常驻工具严格对齐 v1.0.0 极简 Schema：各只有一个必填 id。`get_turn_raw` 额外接受可选的
-`offset` 续读行号，其单页行数上限仍是内部安全值（120 行，最大 300）；
-`read_archived_output` 暴露 `offset` / `limit` / `keyword`（`limit` 上限 300），并且只会读取
-当前调用会话自己的落盘输出——其他会话的 `archive_id` 一律按未找到返回。
+`offset` 续读行号，其单页行数上限仍是内部安全值（120 行，最大 300）。插件不注册任何模型可见的
+归档读取工具，兜底层也不会复制出一套新的 `archive_id` 协议：兜底占位只有普通文件路径与预览，
+回读完全复用 DSH 原生 `read`。
 
 **瞬态退场协议。** 瞬态读取结果在本轮连续推理期间完整保留（保缓存、不失忆）；跨轮时通过一次
 `SurfaceOp` 替换把正文剥离为极简占位并维持 `tool_call` 配对，原始内容仍在 append-only 日志中。
@@ -440,7 +486,8 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 注入两段（`strictGrounding` 控制第一段）：
 
 1. **Strict Grounding Rule** —— 不得猜测被遗忘的代码、路径、参数、命令、错误或输出；改用常驻
-   库展开或读取原文；记录不存在就直说「没有记录」，不许编造。
+   库展开或 `get_turn_raw` 读取原文；记录不存在就直说「没有记录」，不许编造。For-DSH 的系统提示不再
+   提及任何不存在的归档读取工具。
 2. **Turn Index Contract** —— 每次回复的**最末尾**必须输出且仅输出一个
    `<turn_index>…</turn_index>` 块（≤ `indexMaxChars` 字符），写明本轮主题、关键改动/结论，以及硬锚点
    （文件路径、核心函数/类名、报错码、最终结论）。该块是这一轮离开热窗口后的 Tier-1 摘要。
@@ -453,11 +500,15 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ## 数据落盘位置
 
 ```
-$DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-context/archive/
-├── .index/<archive_id>.json                    # 落盘工具输出的元数据
-└── <session-segment>/
-    ├── <archive_id>.txt                        # 原始工具输出（逐字节保留）
-    └── index-session.json                      # 引擎状态快照（摘要、待定/补写摘要、库、recall_count）
+$DSH_HOME/plugins/index-context/                # 或 ~/.dsh/plugins/index-context/
+├── archive/
+│   ├── .index/<archive_id>.json                # 仅旧版本兼容归档的元数据（新流程不再写入）
+│   └── <session-segment>/
+│       ├── <archive_id>.txt                    # 仅旧版本归档的工具输出（只读兼容展示）
+│       └── index-session.json                  # 引擎状态快照（摘要、待定/补写摘要、库、recall_count）
+└── spills/                                     # 仅在未挂载 DSH 原生 spillStore 时由非原生兜底写入
+    └── <session-segment>/
+        └── <安全化工具名>-<随机>.txt            # 完整非原生文本；普通 UTF-8 文件，原生 read 可直接读
 ```
 
 快照以 50 ms 去抖写入，并在撞线/手动压库、摘要补写成功后立即 await 写盘，卸载时也会 flush；
@@ -469,9 +520,13 @@ $DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-conte
 时也会等排队事件落定后写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
 `readSessionSnapshot` 会等待在途写入，插件卸载时会等待所有排队写入完成。
 
-归档元数据只信任由 `sessionId` 与 `archiveId` 推导出的载荷路径；复制或迁移整个数据目录后，
-既有落盘输出仍可读取。插件的 DSH 数据根固定为 `$DSH_HOME/plugins/index-context`（或
-`~/.dsh/plugins/index-context`），并显式把 `<root>/archive` 传给核心引擎；核心自身不依赖 DSH 路径。
+`archive/<session-segment>/index-session.json` 是核心引擎快照的固定位置；`archive/.index` 与旧
+`<archive_id>.txt` 只为兼容历史数据保留，UI 仍可按旧 `sessionId` / `archiveId` 安全展示它们。插件不会
+给新输出分配 `archive_id`。非原生兜底若由 DSH 原生 `ctx.spillStore` 保存，文件位置、命名与清理完全归
+DSH 的 spill 后端负责（本地后端默认位于 OS 临时目录的私有 `dsh-spill-*` 根）；只有未挂载原生后端时
+才写到上表的 `spills/`，这些是普通文本文件，没有索引或元数据，随数据目录保留直到手动清理。
+插件的 DSH 数据根固定为 `$DSH_HOME/plugins/index-context`（或 `~/.dsh/plugins/index-context`），
+并显式把 `<root>/archive` 传给核心引擎作为快照 / 旧兼容数据目录；核心自身不依赖 DSH 路径。
 
 ---
 
@@ -492,15 +547,16 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 | `tests/kv-cache.test.ts` | 第 `k + 1` 批不可变区**逐字节以第 `k` 批开头**；`2n` 预备压缩边界；前缀中无 `[weight`/动态字段 |
 | `tests/weights.test.ts` | `get_turn_raw` 只涨磁盘 `recall_count`；`[回读: Turn N]` 锚点；`open_library` 按回读排序且不抬高计数；`[库内回读权重: …]` pack 元数据快照 |
 | `tests/overflow.test.ts` | 无 80% 主动压缩；撞线把早先轮次压成一个库（旧库同级合并）并保留被中断轮次的常驻摘要；中断/漏采轮次先入库；零丢失 |
-| `tests/transient.test.ts` | 回读结果下一轮折叠；超 2 KiB 工具输出落盘 |
-| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、极简工具 Schema |
-| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验、live options、补写/库来源/快照加固 |
-| `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
+| `tests/transient.test.ts` | 只有 `open_library` / `get_turn_raw` 两个插件检索结果下一轮折叠；低于兜底阈值配置的巨型 `get_turn_raw` 仍按原生分页原样返回、不被 spill |
+| `tests/output-fallback.test.ts` | DSH 原生工具有界结果逐项原样进入会话并被模型看到，原生 spill 路径不被覆盖；真实 `read` 的 50 KiB 级原生封顶结果不被改写；与真实 `dsh-spill-local` + `dsh-spill-policy` 共存；非原生 / MCP 默认 64 KiB 阈值落盘、占位含路径与 UTF-8 安全首尾预览、完整文件逐字节一致、真实沙箱只读模式下原生 `read` 按 `offset` / `limit` 读回；`ctx.spillStore` 优先委托；写入失败 / 配置关闭回退原文 |
+| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、仅注册 `open_library` / `get_turn_raw`、极简工具 Schema 与新增兜底配置默认值 |
+| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验、live options、补写/库来源/快照加固；核心 `TRANSIENT_READ_TOOLS` 与 main 保持一致（含 legacy `read_archived_output` 条目，适配器不注册该工具） |
+| `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、历史兼容归档元数据安全 |
 | `tests/summarizer.test.ts` | `<turn_index>` 提取、清洗后再截断、预算内 `[回读]` 锚点与中断标记、兜底/补写合成 |
 | `tests/turn-backfill.test.ts` | 缺失的一级摘要在下轮第一步与撞线压库前先补写；已冻结摘要不改写；失败保留兜底 |
-| `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；2 KiB 归档与 `read_archived_output` 分页；`get_turn_raw` 错误路径 |
+| `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；插件只有两个模型工具、无归档读取器；`get_turn_raw` 参数与未找到路径；无会话的独立调用不触发兜底 |
 | `tests/library-summary.test.ts` | 模型写库索引、路由覆盖与失败兜底；成员未变的重复压库不重复调用模型；`compaction/summary` 记录真实路由 |
-| `tests/plugin-fixes.test.ts` | 替换事件过滤、溢出后 partial 轮次补全、淘汰/重载恢复、压缩前恢复与落盘、局部区域压缩、跨会话归档隔离、配置上界、归档失败回退、历史投影补写 |
+| `tests/plugin-fixes.test.ts` | 替换事件过滤、溢出后 partial 轮次补全、淘汰/重载恢复、压缩前恢复与落盘、局部区域压缩、配置上界、历史投影补写 |
 
 ## 设计说明
 

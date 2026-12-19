@@ -5,7 +5,11 @@
  */
 export { name, inject, Config, apply } from './plugin/index.js'
 export type { IndexContextConfig } from './plugin/index.js'
-export { TOOL_OUTPUT_MAX_BYTES } from './plugin/config.js'
+export {
+  DEFAULT_FALLBACK_OUTPUT_MAX_BYTES,
+  DSH_NATIVE_OUTPUT_TOOLS,
+  SPILL_PLACEHOLDER_PREFIX,
+} from './plugin/output-fallback.js'
 export { IndexContextEngine } from './core/engine.js'
 export { ToolOutputArchive } from './core/archive.js'
 export { IndexContextCompactionEngine } from './plugin/compaction.js'

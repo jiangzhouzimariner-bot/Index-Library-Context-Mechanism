@@ -1,8 +1,7 @@
 /**
  * Regression tests for the DSH plugin audit fixes: replacement-event
  * filtering, partial-turn completion, hydration/persistence, compaction
- * restore/region behavior, cross-session archive scoping, config bounds, and
- * historical projection strip backfill.
+ * restore/region behavior, config bounds, and historical projection strip backfill.
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,7 +17,6 @@ import {
   appendUserMessage,
   beginTurn,
   derivedText,
-  executeTool,
   finishTurn,
   mountHarness,
   runPreStep,
@@ -276,57 +274,11 @@ describe('plugin fixes: hydration, eviction, and compaction recovery', () => {
   })
 })
 
-describe('plugin fixes: scoping, config bounds, and archive failure fallback', () => {
-  it('denies cross-session read_archived_output', async () => {
-    const harness = await boot({ mode: 'freeze', hotWindowTurns: 10 }, 'scope-a')
-    const { ctx, agent } = harness
-    const compaction = ctx.compaction as IndexContextCompactionEngine
-    const decision = await compaction.currentEngine.ingestToolOutput('scope-a', {
-      toolName: 'bash',
-      callId: 'call-secret',
-      text: 'secret payload '.repeat(400),
-    })
-    const archiveId = decision.archive?.archiveId as string
-    expect((await executeTool(ctx, agent, 'read_archived_output', { archive_id: archiveId })).text).toContain('secret payload')
-    const other = await addSession(harness, 'scope-b')
-    const foreign = await executeTool(ctx, other.agent, 'read_archived_output', { archive_id: archiveId })
-    expect(foreign.isError).toBe(false)
-    expect(foreign.text).toContain('was not found')
-    expect(foreign.text).not.toContain('secret payload')
-  })
-
+describe('plugin fixes: config bounds', () => {
   it('Config rejects numeric values above the core bounds', () => {
     expect(() => ConfigSchema({ hotWindowTurns: 10001 })).toThrow()
     expect(() => ConfigSchema({ indexMaxChars: 100001 })).toThrow()
     expect(() => ConfigSchema({ maxSessions: 100001 })).toThrow()
     expect(() => ConfigSchema({ hotWindowTurns: 10000, indexMaxChars: 100000, maxSessions: 100000 })).not.toThrow()
-  })
-
-  it('returns the original tool output when disk archiving fails', async () => {
-    const harness = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 5 }, {
-      sessionId: 'archive-fail',
-      registerTools: (toolCtx) => {
-        toolCtx.tools.register({
-          name: 'emit_bytes',
-          description: 'Emits a payload of a requested byte size',
-          parameters: { type: 'object', properties: { bytes: { type: 'integer', required: true } }, additionalProperties: false } as never,
-          output: {
-            schema: { type: 'string' },
-            render: (_args: unknown, value: unknown) => [{ type: 'text', text: String(value) }],
-          },
-          execute: async (args: unknown) => 'z'.repeat(Number((args as { bytes?: number }).bytes ?? 0)),
-        } as never)
-      },
-    })
-    harnesses.push(harness)
-    const { ctx, agent } = harness
-    const compaction = ctx.compaction as IndexContextCompactionEngine
-    const archive = compaction.currentEngine.archive as unknown as { archive: (input: unknown) => Promise<unknown> }
-    archive.archive = async () => { throw new Error('disk full') }
-    await new Promise(resolve => setTimeout(resolve, 10))
-    const result = await executeTool(ctx, agent, 'emit_bytes', { bytes: 3000 }, 'call-archive-fail')
-    expect(result.isError).toBe(false)
-    expect(Buffer.byteLength(result.text, 'utf8')).toBeGreaterThanOrEqual(3000)
-    expect(result.text).not.toContain('[tool output archived')
   })
 })
