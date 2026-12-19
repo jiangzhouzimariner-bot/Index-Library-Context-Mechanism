@@ -16,30 +16,28 @@ function newRuntime(root: string, config: Record<string, unknown> = {}, host?: I
 }
 
 /** Drive one complete turn through the normalized event vocabulary. */
-function runTurn(rt: IndexContextRuntime, sessionId: string, turn: number, options: {
+async function runTurn(rt: IndexContextRuntime, sessionId: string, turn: number, options: {
   userText?: string
   reply?: string
   tools?: readonly { callId: string; name: string; arguments: string; output: string; isError?: boolean }[]
 } = {}): ReturnType<IndexContextRuntime['ingestEvent']> {
   const events: AdapterTurnEvent[] = [{ type: 'turn/start', turn, time: turn * 1000 }]
-  rt.ingestEvent(sessionId, events[0] as AdapterTurnEvent)
-  rt.ingestEvent(sessionId, { type: 'user/message', text: options.userText ?? `request ${turn}` })
-  let step = 1
+  await rt.ingestEvent(sessionId, events[0] as AdapterTurnEvent)
+  await rt.ingestEvent(sessionId, { type: 'user/message', text: options.userText ?? `request ${turn}` })
   for (const tool of options.tools ?? []) {
-    rt.ingestEvent(sessionId, { type: 'tool/call', turn, callId: tool.callId, toolName: tool.name, text: tool.arguments })
-    rt.ingestEvent(sessionId, { type: 'tool/result', turn, callId: tool.callId, text: tool.output, isError: tool.isError === true })
-    step += 1
+    await rt.ingestEvent(sessionId, { type: 'tool/call', turn, callId: tool.callId, toolName: tool.name, text: tool.arguments })
+    await rt.ingestEvent(sessionId, { type: 'tool/result', turn, callId: tool.callId, text: tool.output, isError: tool.isError === true })
   }
-  rt.ingestEvent(sessionId, {
+  await rt.ingestEvent(sessionId, {
     type: 'assistant/message',
     turn,
     text: options.reply ?? `r${turn} <turn_index>summary ${turn}</turn_index>`,
   })
-  return rt.ingestEvent(sessionId, { type: 'turn/end', turn, time: turn * 1000 + 500 })
+  return await rt.ingestEvent(sessionId, { type: 'turn/end', turn, time: turn * 1000 + 500 })
 }
 
 describe('IndexContextRuntime: configuration and host hooks', () => {
-  it('resolves defaults and hands the prompt + tools to the host', () => {
+  it('resolves defaults and hands the prompt + tools to the host', async () => {
     const root = makeTempDir()
     try {
       const resolved = resolveRuntimeConfig({ dataDir: root })
@@ -75,17 +73,17 @@ describe('IndexContextRuntime: turn ingestion and freeze batches', () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'freeze', hotWindowTurns: 2, indexMaxChars: 120 })
-      expect(runTurn(rt, 's', 1).archivedTurnIds).toEqual([])
-      expect(runTurn(rt, 's', 2).archivedTurnIds).toEqual([])
-      expect(runTurn(rt, 's', 3).archivedTurnIds).toEqual([])
+      expect((await runTurn(rt, 's', 1)).archivedTurnIds).toEqual([])
+      expect((await runTurn(rt, 's', 2)).archivedTurnIds).toEqual([])
+      expect((await runTurn(rt, 's', 3)).archivedTurnIds).toEqual([])
       expect(rt.engine.hotTurns('s')).toEqual([1, 2, 3])
 
-      const fourth = runTurn(rt, 's', 4)
+      const fourth = await runTurn(rt, 's', 4)
       expect(fourth.archivedTurnIds).toEqual([1, 2])
       expect(fourth.pendingCheckpointTurns).toEqual([1, 2])
       expect(rt.engine.hotTurns('s')).toEqual([3, 4])
 
-      const step = rt.beforeStep('s', { turn: 5 })
+      const step = await rt.beforeStep('s', { turn: 5 })
       expect(step.checkpoint).toBeDefined()
       expect(step.checkpoint?.kind).toBe('checkpoint')
       expect(step.checkpoint?.reason).toBe('freeze')
@@ -95,7 +93,7 @@ describe('IndexContextRuntime: turn ingestion and freeze batches', () => {
       expect(step.checkpoint?.text).toContain('<turn_summary turn="2">')
       expect(step.checkpoint?.text).not.toContain('<turn_summary turn="3">')
       // Nothing pending anymore.
-      expect(rt.beforeStep('s', { turn: 5 }).checkpoint).toBeUndefined()
+      expect((await rt.beforeStep('s', { turn: 5 })).checkpoint).toBeUndefined()
       expect(rt.hasPending('s')).toBe(false)
       await rt.unload()
     } finally {
@@ -103,33 +101,33 @@ describe('IndexContextRuntime: turn ingestion and freeze batches', () => {
     }
   })
 
-  it('rolling archives the oldest turn past the window on every turn', () => {
+  it('rolling archives the oldest turn past the window on every turn', async () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 120 })
-      expect(runTurn(rt, 's', 1).archivedTurnIds).toEqual([])
-      expect(runTurn(rt, 's', 2).archivedTurnIds).toEqual([])
-      expect(runTurn(rt, 's', 3).archivedTurnIds).toEqual([1])
+      expect((await runTurn(rt, 's', 1)).archivedTurnIds).toEqual([])
+      expect((await runTurn(rt, 's', 2)).archivedTurnIds).toEqual([])
+      expect((await runTurn(rt, 's', 3)).archivedTurnIds).toEqual([1])
       expect(rt.engine.hotTurns('s')).toEqual([2, 3])
-      const checkpoint = rt.flushPending('s')
+      const checkpoint = await rt.flushPending('s')
       expect(checkpoint?.text).toContain('<turn_summary turn="1">')
     } finally {
       cleanupTempDir(root)
     }
   })
 
-  it('records successful get_turn_raw calls as the code-authored read-back anchor', () => {
+  it('records successful get_turn_raw calls as the code-authored read-back anchor', async () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 200 })
-      runTurn(rt, 's', 1)
-      runTurn(rt, 's', 2)
+      await runTurn(rt, 's', 1)
+      await runTurn(rt, 's', 2)
       // Turn 3 reads turn 1 back through a successful get_turn_raw call.
-      runTurn(rt, 's', 3, {
+      await runTurn(rt, 's', 3, {
         tools: [{ callId: 'call-raw-1', name: 'get_turn_raw', arguments: '{"turn_id":1}', output: 'raw text' }],
         reply: 'continued <turn_index>resumed after reading turn 1</turn_index>',
       })
-      runTurn(rt, 's', 4, { reply: 'four <turn_index>summary 4</turn_index>' })
+      await runTurn(rt, 's', 4, { reply: 'four <turn_index>summary 4</turn_index>' })
       const summary = rt.engine.summaryOf('s', 3)
       expect(summary?.archived).toBe(true)
       expect(summary?.text.startsWith('[回读: Turn 1]')).toBe(true)
@@ -141,12 +139,12 @@ describe('IndexContextRuntime: turn ingestion and freeze batches', () => {
 })
 
 describe('IndexContextRuntime: overflow and manual packs', () => {
-  it('handleOverflow adopts missed turns, packs one library, and returns retry + a replacement checkpoint', () => {
+  it('handleOverflow adopts missed turns, packs one library, and returns retry + a replacement checkpoint', async () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 120 })
-      runTurn(rt, 's', 1)
-      runTurn(rt, 's', 2)
+      await runTurn(rt, 's', 1)
+      await runTurn(rt, 's', 2)
       // Turn 3 starts and is interrupted before turn/end; its content is only in the host log.
       const log: AdapterTurnEvent[] = [
         { type: 'turn/start', turn: 1 },
@@ -161,7 +159,7 @@ describe('IndexContextRuntime: overflow and manual packs', () => {
         { type: 'user/message', text: 'interrupted request 3' },
         { type: 'assistant/message', turn: 3, text: 'partial answer 3' },
       ]
-      const result = rt.handleOverflow('s', log)
+      const result = await rt.handleOverflow('s', log)
       expect(result.compacted).toBe(true)
       expect(result.retry).toBe(true)
       expect(result.checkpoint?.replaceAllArchived).toBe(true)
@@ -188,18 +186,18 @@ describe('IndexContextRuntime: overflow and manual packs', () => {
     }
   })
 
-  it('compactNow merges libraries sideways and returns retry=false', () => {
+  it('compactNow merges libraries sideways and returns retry=false', async () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { hotWindowTurns: 10, indexMaxChars: 120 })
-      runTurn(rt, 's', 1)
-      runTurn(rt, 's', 2)
-      const first = rt.compactNow('s')
+      await runTurn(rt, 's', 1)
+      await runTurn(rt, 's', 2)
+      const first = await rt.compactNow('s')
       expect(first.compacted).toBe(true)
       expect(first.retry).toBe(false)
       expect(first.checkpoint?.text).toContain('lib_1-2')
-      runTurn(rt, 's', 3)
-      const second = rt.compactNow('s')
+      await runTurn(rt, 's', 3)
+      const second = await rt.compactNow('s')
       expect(second.checkpoint?.text).toContain('lib_1-3')
       expect(rt.engine.libraries('s')).toHaveLength(1)
     } finally {
@@ -245,7 +243,7 @@ describe('IndexContextRuntime: tool-output guard and transient read folding', ()
     }
   })
 
-  it('beforeStep folds earlier transient read results once and never same-turn results', () => {
+  it('beforeStep folds earlier transient read results once and never same-turn results', async () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { hotWindowTurns: 10 })
@@ -255,13 +253,13 @@ describe('IndexContextRuntime: tool-output guard and transient read folding', ()
         { turnId: 1, callId: 'plain', toolName: 'bash' },
         { turnId: 3, callId: 'same-turn', toolName: 'open_library' },
       ]
-      const first = rt.beforeStep('s', { turn: 3, readResults: reads })
+      const first = await rt.beforeStep('s', { turn: 3, readResults: reads })
       expect(first.folds.map(item => item.callId)).toEqual(['old-open', 'old-raw'])
       expect(first.instructions.map(item => item.kind)).toEqual(['fold-read', 'fold-read'])
       expect(first.folds[0]?.text).toContain('[ephemeral read folded (turn 1): open_library')
       expect(first.folds[0]?.text).toContain('Call the tool again if you need that data.')
       // Idempotent: already-folded call ids are skipped.
-      expect(rt.beforeStep('s', { turn: 4, readResults: reads }).folds.map(item => item.callId)).toEqual(['same-turn'])
+      expect((await rt.beforeStep('s', { turn: 4, readResults: reads })).folds.map(item => item.callId)).toEqual(['same-turn'])
     } finally {
       cleanupTempDir(root)
     }
@@ -273,9 +271,9 @@ describe('IndexContextRuntime: tools and snapshot persistence', () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 160 })
-      runTurn(rt, 's', 1, { reply: 'one <turn_index>parser refactor plan alpha</turn_index>' })
-      runTurn(rt, 's', 2, { reply: 'two <turn_index>parser rewrite beta</turn_index>' })
-      runTurn(rt, 's', 3, { reply: 'three <turn_index>parser tests gamma</turn_index>' })
+      await runTurn(rt, 's', 1, { reply: 'one <turn_index>parser refactor plan alpha</turn_index>' })
+      await runTurn(rt, 's', 2, { reply: 'two <turn_index>parser rewrite beta</turn_index>' })
+      await runTurn(rt, 's', 3, { reply: 'three <turn_index>parser tests gamma</turn_index>' })
       await rt.guardToolOutput('s', { toolName: 'bash', callId: 'big', text: 'Z'.repeat(4000) })
       const tools = Object.fromEntries(rt.tools().map(tool => [tool.name, tool]))
       const rawTool = tools.get_turn_raw
@@ -295,7 +293,7 @@ describe('IndexContextRuntime: tools and snapshot persistence', () => {
         expect(raw?.text).toContain('parser rewrite')
       }
       expect(rt.engine.recallCount('s', 2)).toBe(3)
-      rt.compactNow('s')
+      await rt.compactNow('s')
       const opened = await openTool?.execute('s', { library_id: 'lib_1-3' })
       expect(opened?.found).toBe(true)
       expect(opened?.text).toContain('most recalled first')
@@ -315,8 +313,8 @@ describe('IndexContextRuntime: tools and snapshot persistence', () => {
     const root = makeTempDir()
     try {
       const rt = newRuntime(root, { mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 120 })
-      runTurn(rt, 'persist-session', 1)
-      runTurn(rt, 'persist-session', 2)
+      await runTurn(rt, 'persist-session', 1)
+      await runTurn(rt, 'persist-session', 2)
       expect(rt.engine.archivedTurns('persist-session')).toEqual([1])
       const checkpoint = rt.engine.renderCheckpoint('persist-session')
       const recall = rt.engine.recallCount('persist-session', 1)
@@ -325,7 +323,7 @@ describe('IndexContextRuntime: tools and snapshot persistence', () => {
       expect(rt.engine.hasSession('persist-session')).toBe(true)
 
       // Disposing flushes the snapshot through the eviction listener and frees memory.
-      rt.disposeSession('persist-session')
+      await rt.disposeSession('persist-session')
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(rt.engine.hasSession('persist-session')).toBe(false)
 

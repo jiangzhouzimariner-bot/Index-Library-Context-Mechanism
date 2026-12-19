@@ -100,6 +100,8 @@ regime changes.
   to compact placeholders at the next turn's pre-step. In the per-step workloads that fold
   is spread across the turn's 100 steps; in light chat it lands at the next turn's single
   request. "Net" is the context growth per turn after that fold.
+- Batch counts count pre-compaction batches whose checkpoint is observed by a later request;
+  a batch triggered at the end of the final turn (turn 100) has no following request to observe it.
 - Prefix cache hit = longest common prefix with the previous request's prompt (ideal
   prefix cache). Cost-equivalent prices cached input at 0.1× normal input and ignores
   output pricing; failed overflowing requests are not billed; a collision checkpoint is
@@ -159,8 +161,8 @@ No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: eight turns need ~1.64M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
-| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
+| operating path / count | **collision path**: eight turns need ~1.64M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, no auxiliary LLM call by default → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
+| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; no auxiliary LLM call by default; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 1.00M / 519k | 1.00M / 509k |
 | cumulative input | 5.19B | 5.12B |
 | uncached prefill | **46.9M** | 60.1M |
@@ -177,8 +179,8 @@ No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: eight turns need ~4.84M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
-| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
+| operating path / count | **collision path**: eight turns need ~4.84M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, no auxiliary LLM call by default → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
+| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; no auxiliary LLM call by default; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 999k / 523k | 997k / 509k |
 | cumulative input | 5.23B | 5.17B |
 | uncached prefill | **112.6M** | 160.3M |
@@ -208,7 +210,7 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 - **Across scenarios (same mechanism).** Scheduled pre-compaction needs `2n` turns to fit inside the window:
   with `n = 4` that means a net growth of ≲ 122.5k tokens per turn (`2n × turn ≤ C − D`). Light
   chat (10k) and chat (40k) qualify; regular development (~205k) and extreme (~605k) do not,
-  so they run 22 / 70 zero-LLM collisions instead of 23 / 0 pre-compaction batches. The overflow
+  so they run 22 / 70 collision packs (no auxiliary LLM call by default) instead of 23 / 0 pre-compaction batches. The overflow
   regimes sit at similar cumulative input because the "fill to ~1M, then reset" sawtooth
   averages ≈ `C/2`; what changes across scenarios is uncached prefill (7.7M → 46.9M →
   112.6M), hit rate (99.70% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output
@@ -217,6 +219,10 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 - **Tuning `n`:** with `hotWindowTurns: 1` (capacity 2 turns), regular development also
   stays on the scheduled pre-compaction path in this model (0 overflows, 4.01B cumulative input, ~446M
   cost-equivalent).
+- **Auxiliary LLM calls.** The scenario tables model the generic default: no separate LLM
+  call for library index or backfill. The DSH plugin uses a routed model for those compact
+  lines when available (with deterministic fallback); the per-turn `<turn_index>` block is
+  still part of the main model reply.
 - **Longer horizon (1,000 turns, light chat).** Still zero overflows: 139.9M cumulative
   input and 32.1M cost-equivalent, against 511.0M and 69.1M for conventional compaction.
 - **Sensitivity:** if the read-backs cluster at the end of a turn instead of being spread
@@ -241,11 +247,18 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   without a `turn/end` gets a fallback summary ending in
   `(turn was interrupted before it finished)`). The **first token** of a summary is written by code, not
   the model: when this turn read back older turns through `get_turn_raw`, the summary
-  starts with `[回读: Turn 3, Turn 12]`. Once it enters the resident prefix a Tier-1 summary is
-  never edited, reworded, reordered, or annotated with a changing score.
+  starts with `[回读: Turn 3, Turn 12]`. When a host supplies the optional adapter hook
+  `summarizeTurn`, a missing fallback summary can be replaced by model backfill before it
+  freezes; the deterministic fallback remains without a hook or when the call fails. The
+  code-authored anchor and interrupted marker are kept whole whenever the character budget
+  can fit them (at very small `indexMaxChars` budgets the marker is omitted rather than
+  sliced). Once it enters the resident prefix a Tier-1 summary is never edited, reworded,
+  reordered, or annotated with a changing score.
 - **Tier-2 — library (no parent).** A named grouping of a contiguous Tier-1 range: every member
-  summary is kept verbatim, and the library name is a deterministic concatenation of the
-  highest-recall summaries (zero LLM involvement). Libraries only merge **sideways** — there is
+  summary is kept verbatim. The library name is written by the optional host hook
+  `summarizeLibrary` (`PackLibraryOptions.libraryName`); without a hook or when the call
+  fails it falls back to a deterministic concatenation of the highest-recall summaries.
+  The generic runtime makes no LLM calls by default. Libraries only merge **sideways** — there is
   no directory above them. A library line is what stays resident in the prefix:
   `lib_1-8 · turns 1-8 · <library name>`.
 
@@ -282,11 +295,12 @@ The library deliberately has **no weight decay** and **no background re-sorting*
    increments only that turn's `recall_count` on disk. Expanding a library is a directory
    lookup and does not bump any single turn's counter. No old summary is rewritten; no
    score is ever printed in the resident prefix.
-3. **Collision-time only.** A library pack is a deterministic, zero-LLM merge: every
-   Tier-1 summary stays verbatim and is merged sideways into **one** library; the library
-   name is assembled from the highest-recall summaries, and the counters are snapshotted
-   as ignorable pack metadata (`[库内回读权重: …]`). Recall also orders tool output
-   (`open_library` lists the most recalled first).
+3. **Collision-time only.** Every Tier-1 summary stays verbatim and is merged sideways
+   into **one** library. By default the library name is a deterministic, zero-LLM digest of
+   the highest-recall summaries; an optional host `summarizeLibrary` hook can write that one
+   line with a model instead. The counters are snapshotted as ignorable pack metadata
+   (`[库内回读权重: …]`). Recall also orders tool output (`open_library` lists the most
+   recalled first).
 
 ### Window rotation
 
@@ -315,10 +329,12 @@ signal (context-window overflow or a manual compact request) triggers a collisio
    cannot silently destroy it. An unfinished turn that opened but recorded nothing is skipped; a
    recovered turn is flagged `partial` and its fallback summary ends with
    `(turn was interrupted before it finished)`.
-1. **Deterministic pack (earlier turns).** Every earlier Tier-1 summary, together with any
-   existing Tier-2 library, is merged sideways into **one** library; the library name is
-   ranked by the disk `recall_count` counters and no summary text is rewritten by an LLM.
-   The interrupted open turn's summary is **not** folded into this library.
+1. **Pack (earlier turns).** Every earlier Tier-1 summary, together with any existing
+   Tier-2 library, is merged sideways into **one** library; no summary text is rewritten
+   by an LLM. The library index line comes from the optional host `summarizeLibrary` hook,
+   or from the deterministic digest ranked by the disk `recall_count` counters when no hook
+   is configured or the call fails. The interrupted open turn's summary is **not** folded
+   into this library.
 2. **Raw → index.** Earlier hot turns still injected are pre-compacted into Tier-1
    summaries and folded into that library. The interrupted open turn is pre-compacted too, but its Tier-1
    summary stays **resident** in the checkpoint's `<immutable_turn_summaries>` (its fallback
@@ -330,8 +346,10 @@ signal (context-window overflow or a manual compact request) triggers a collisio
    **one** merged checkpoint carrying the library block and, when present, the resident
    interrupted-turn summary (`replaceAllArchived: true`). A scheduled pre-compaction batch still never
    rewrites an earlier checkpoint — only a collision folds stale nodes away, so `open_library`
-   never sees a merged-away library id. The interrupted turn's raw record stays in the cold
-   ledger and is pageable with `get_turn_raw`.
+   never sees a merged-away library id. The interrupted turn's partial raw record stays in
+   the cold ledger and is pageable with `get_turn_raw`. If the retry completes that turn,
+   its full raw record replaces the partial record; an already-frozen resident summary
+   stays immutable as the interrupted summary.
 4. **Retry.** On overflow the result says `retry: true` so the host retries the request.
 5. **Unfinished turn at overflow.** An unfinished turn still open when the overflow is
    reported is covered by steps 0–3: it is adopted as `partial`, pre-compacted into a Tier-1
@@ -380,19 +398,27 @@ engine.packLibrary('session-1', { keepResidentTurnIds: [3] }) // pack earlier tu
 
 `src/adapter` wires the core into any host through a small normalized contract.
 `IndexContextRuntime` keeps one engine and returns **surface instructions** instead of
-touching a host surface:
+touching a host surface. Session methods are async and restore a persisted snapshot
+automatically before touching engine state (`ensureState` is public for hosts that want to
+warm a session up front). Optional host hooks in `IndexContextHost` supply
+`setSystemPrompt`, `registerTools`, and the two one-shot model callbacks `summarizeTurn`
+(missing Tier-1 backfill) and `summarizeLibrary` (model-written Tier-2 library index);
+`mount()` calls the first two once.
 
 | method | purpose |
 | --- | --- |
-| `ingestEvent(sessionId, event)` | feed normalized `turn/start`, `user/message`, `tool/call`, `tool/result`, `assistant/message`, `turn/end`; `turn/end` ingests the raw turn and applies window rotation |
+| `ensureState(sessionId)` | restore the session snapshot from disk if it is not in memory yet (awaited automatically by all session entry points) |
+| `ingestEvent(sessionId, event)` | feed normalized `turn/start`, `user/message`, `tool/call`, `tool/result`, `assistant/message`, `turn/end`; `turn/end` ingests the raw turn (replacing a partial record when an interrupted turn completes) and applies window rotation |
 | `guardToolOutput(sessionId, { toolName, callId, text })` | archive an oversized tool output to disk and return the compact placeholder |
-| `beforeStep(sessionId, { turn, readResults? })` | fold earlier transient read results and project any pending pre-compaction batch |
-| `handleOverflow(sessionId, logEvents?)` | adopt missed/interrupted turns, pack earlier turns into one library, keep the interrupted turn's summary resident, return `{ retry, checkpoint }` |
-| `compactNow(sessionId, logEvents?)` | explicit manual pack (e.g. `/compact`) |
+| `beforeStep(sessionId, { turn, readResults?, signal? })` | backfill missing summaries via the optional `summarizeTurn` hook, fold earlier transient read results, and project any pending pre-compaction batch |
+| `backfillMissingSummaries(sessionId, signal?)` | ask the optional `summarizeTurn` hook to replace pending fallback Tier-1 summaries |
+| `pack(sessionId, { logEvents?, includeOpenTurn?, reason, signal? })` | collision pack primitive used by `handleOverflow` and `compactNow` |
+| `handleOverflow(sessionId, logEvents?, { signal? })` | adopt missed/interrupted turns, backfill, pack earlier turns into one library, keep the interrupted turn's summary resident, return `{ compacted, retry, checkpoint, weights? }` |
+| `compactNow(sessionId, logEvents?, { signal? })` | explicit manual pack (e.g. `/compact`) |
 | `flushPending(sessionId)` | the append-only checkpoint for the pending pre-compaction batch |
-| `tools()` | the three host-neutral retrieval tool definitions (JSON Schema parameters + `execute`) |
-| `systemPromptText()` | grounding rule + `<turn_index>` contract |
-| `flushSession` / `disposeSession` / `unload()` | snapshot persistence and memory cleanup |
+| `tools()` | the three host-neutral retrieval tool definitions (JSON Schema parameters + `execute`); archive reads are scoped to the calling session |
+| `systemPromptText()` / `mount()` | grounding rule + `<turn_index>` contract; hand prompt/tools to host hooks once |
+| `flushSession` / `flushAll` / `disposeSession` / `unload()` | snapshot persistence, eviction, and memory cleanup |
 
 A host applies the two instruction kinds to its model-visible surface:
 
@@ -404,7 +430,10 @@ A host applies the two instruction kinds to its model-visible surface:
 
 The host keeps its append-only raw log untouched and strips `<turn_index>` blocks from
 model-visible projected messages itself (the helper `stripTurnIndexTags` is exported from
-`core`).
+`core`). It calls `guardToolOutput` on a tool result for the model-visible surface while
+still forwarding the original `tool/result` text to `ingestEvent`, so the cold ledger stays
+lossless; `beforeStep` computes fold instructions from the `readResults` refs the host passes
+enumerating earlier transient tool results on its surface.
 
 ### Configuration
 
@@ -413,11 +442,11 @@ model-visible projected messages itself (the helper `stripTurnIndexTags` is expo
 | key | type | default | meaning |
 | --- | --- | --- | --- |
 | `mode` | `freeze` \| `rolling` | `freeze` | `freeze` is **scheduled pre-compaction**: the prefix stays byte-stable because the oldest `n` turns are pre-compacted in one batch when turn `2n` completes (then every `n` turns); `rolling` slides every turn (big drop in cache hits) |
-| `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in scheduled pre-compaction mode the window holds `2n` turns and pre-compacts the oldest `n` at the end of turn `2n` (then every `n` turns) |
-| `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary |
+| `hotWindowTurns` | integer in [1, 10000] | `4` | verbatim window size `n`; in scheduled pre-compaction mode the window holds `2n` turns and pre-compacts the oldest `n` at the end of turn `2n` (then every `n` turns) |
+| `indexMaxChars` | integer in [16, 100000] | `200` | hard character budget for one immutable Tier-1 summary and the model-written Tier-2 library index line |
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
-| `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
-| `toolOutputMaxBytes` | integer ≥ 256 | `2048` | tool outputs larger than this many UTF-8 bytes are archived to disk |
+| `maxSessions` | integer in [1, 100000] | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
+| `toolOutputMaxBytes` | integer in [256, 100000000] | `2048` | tool outputs larger than this many UTF-8 bytes are archived to disk |
 | `dataDir` | path | `$INDEX_CONTEXT_HOME` or `~/.index-context` | root for the archive and session snapshots |
 | `persistDebounceMs` | number ≥ 0 | `50` | debounce for session snapshot writes |
 
@@ -463,13 +492,17 @@ $INDEX_CONTEXT_HOME/archive/                    # or ~/.index-context/archive/
     └── index-session.json                      # engine state snapshot (summaries, libraries, recall_count)
 ```
 
-The snapshot is written with a 50 ms debounce and flushed on unload; on mount the
-engine restores it lazily, so a restart never re-ingests a turn or loses a recall count.
-Snapshots are compact JSON (no redundant `transcript` or re-derivable `frozenTag`). At most
-`maxSessions` session states stay in memory; the oldest is evicted to disk first, and a
-disposed session (`disposeSession`) is flushed and dropped from memory as well. Writes for
-the same session file are serialized and use a unique temp name; `readSessionSnapshot` waits
-for an in-flight write, and `unload()` awaits all queued writes.
+The snapshot is written with a 50 ms debounce, flushed immediately after collision packs
+and backfills, and flushed on unload; on first use the engine restores it lazily (waiting
+for any in-flight write), so a restart never re-ingests a turn or loses a recall count,
+model-backfilled pending summary, or library provenance. Snapshots are compact JSON (no
+redundant `transcript` or re-derivable `frozenTag`). At most `maxSessions` session states
+stay in memory; the oldest is evicted to disk first, and a disposed session
+(`disposeSession`) is flushed and dropped from memory as well. Writes for the same session
+file are serialized and use a unique temp name; `readSessionSnapshot` waits for an in-flight
+write, and `unload()` awaits all queued writes. Archive metadata is validated against a path
+re-derived from the session id and archive id, so moving or copying the archive root keeps
+archived outputs readable.
 
 ---
 
@@ -489,8 +522,10 @@ smoke import of the built entries on Node 22 and 24.
 | --- | --- |
 | `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, options validation |
 | `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
-| `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback |
+| `tests/summarizer.test.ts` | `<turn_index>` extraction, sanitization before truncation, bounded `[回读]` anchors, interrupted marker, fallback/backfill composition |
+| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, live options, backfill/library provenance and malformed-snapshot hardening |
 | `tests/adapter.test.ts` | host-neutral runtime: turn ingestion, pre-compaction batch checkpoints, overflow/manual packs, tool-output guard, transient read folding, tool execution, snapshot persistence |
+| `tests/adapter-lifecycle.test.ts` | lazy restore across ingest/tools/beforeStep/pack, persistence after packs/reads/eviction, completed partial turns, host backfill/library hooks, cross-session archive denial, event ownership, dispose race, pending batches |
 
 ## Design notes
 
@@ -499,10 +534,12 @@ smoke import of the built entries on Node 22 and 24.
 - `src/adapter/` is the host-neutral adapter: a normalized event vocabulary, the
   `IndexContextRuntime` state machine, and `SurfaceInstruction`s. A host adapter only maps
   its events in and applies the returned instructions to its surface.
-- The dsh-specific Cordis plugin (compaction service, system-prompt section, message
-  projection, `tools/post-execute` watermark, resume/request-error listeners) lives on the
-  `For-DSH` branch, which is the repository's default branch. `main` intentionally carries
-  no `dsh.bundle` manifest.
+- The core and adapter fixes are kept in parity with the dsh Cordis plugin (compaction
+  service, system-prompt section, message projection, tool-output interceptor, backfill and
+  model-written library-index hooks), which lives on the `For-DSH` branch, the repository's
+  default branch. The DSH plugin wires the two optional LLM callbacks into its own auxiliary
+  model requests; the generic runtime stays zero-LLM unless a host supplies hooks. `main`
+  intentionally carries no `dsh.bundle` manifest.
 
 ## License
 

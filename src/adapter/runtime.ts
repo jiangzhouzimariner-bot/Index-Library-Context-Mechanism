@@ -26,16 +26,16 @@ import { join } from 'node:path'
 import { ToolOutputArchive } from '../core/archive.js'
 import { IndexContextEngine, TRANSIENT_READ_TOOLS } from '../core/engine.js'
 import { PROMPT_SECTION_NAME, renderIndexContextPrompt } from '../core/prompt.js'
-import { extractTurnIndex } from '../core/summarizer.js'
 import {
   applyTurnEvent,
   collectTurns,
   createRawTurnBuilder,
   finalizeRawTurn,
+  parseTurnId,
 } from '../core/turn.js'
 import type { RawTurnBuilder, TurnEventInput } from '../core/turn.js'
 import { resolveIndexContextOptions } from '../core/types.js'
-import type { IndexMode } from '../core/types.js'
+import type { RawTurnRecord } from '../core/types.js'
 import type {
   AdapterToolResult,
   AdapterToolSpec,
@@ -73,13 +73,7 @@ export function defaultDataDir(): string {
 
 /** Validate and default the runtime configuration. */
 export function resolveRuntimeConfig(config: IndexContextRuntimeConfig = {}): ResolvedRuntimeConfig {
-  const engineOptions = resolveIndexContextOptions({
-    ...config.mode === undefined ? {} : { mode: config.mode as IndexMode },
-    ...config.hotWindowTurns === undefined ? {} : { hotWindowTurns: config.hotWindowTurns },
-    ...config.indexMaxChars === undefined ? {} : { indexMaxChars: config.indexMaxChars },
-    ...config.maxSessions === undefined ? {} : { maxSessions: config.maxSessions },
-    ...config.toolOutputMaxBytes === undefined ? {} : { toolOutputMaxBytes: config.toolOutputMaxBytes },
-  })
+  const engineOptions = resolveIndexContextOptions(config)
   const persistDebounceMs = config.persistDebounceMs ?? 50
   if (typeof persistDebounceMs !== 'number' || !Number.isFinite(persistDebounceMs) || persistDebounceMs < 0) {
     throw new Error(`index-context: persistDebounceMs (${String(persistDebounceMs)}) must be a non-negative number`)
@@ -99,12 +93,11 @@ export function resolveRuntimeConfig(config: IndexContextRuntimeConfig = {}): Re
 /** Per-session ingestion bookkeeping kept outside the pure engine. */
 interface SessionTracker {
   builder?: RawTurnBuilder
-  /** callId -> tool name for every tool call seen in this session. */
-  readonly callNames: Map<string, string>
-  /** Turns this open turn has read back, captured from successful `get_turn_raw` calls. */
-  recalledTurnIds: number[]
-  /** callId -> turn_id requested via `get_turn_raw` during the open turn. */
-  readonly rawCalls: Map<string, number>
+}
+
+/** Whether an optional cancellation signal has been aborted. */
+function aborted(signal: AbortSignal | undefined): boolean {
+  return signal?.aborted === true
 }
 
 /** Clamp a model-supplied integer into [min, max]. */
@@ -122,6 +115,17 @@ function asRecord(args: unknown): Record<string, unknown> {
 function hasContent(record: { userText: string; assistantTexts: readonly string[]; toolCalls: readonly unknown[]; toolResults: readonly unknown[] }): boolean {
   return record.userText.length > 0 || record.assistantTexts.length > 0
     || record.toolCalls.length > 0 || record.toolResults.length > 0
+}
+
+/** Whether an open live builder recorded anything worth adopting. */
+function builderHasContent(builder: RawTurnBuilder): boolean {
+  return (builder.userText ?? '').length > 0 || builder.assistantTexts.length > 0
+    || builder.toolCalls.length > 0 || builder.toolResults.length > 0
+}
+
+/** Freeze the current open builder as a partial record without closing it. */
+function partialRecordOf(builder: RawTurnBuilder): RawTurnRecord {
+  return Object.freeze({ ...finalizeRawTurn(builder), partial: true as const })
 }
 
 /** Turn id of the open turn at the tail of a normalized host log, if any. */
@@ -153,8 +157,9 @@ export class IndexContextRuntime {
   private readonly persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
   private readonly snapshotWrites = new Set<Promise<void>>()
   private readonly gates = new Map<string, Promise<unknown>>()
-  /** sessionId + callId of transient read results already folded into a placeholder. */
-  private readonly foldedReads = new Set<string>()
+  /** callIds of transient read results already folded into a placeholder, scoped by session. */
+  private readonly foldedReads = new Map<string, Set<string>>()
+  private readonly latestSnapshotWrite = new Map<string, Promise<void>>()
 
   constructor(config: IndexContextRuntimeConfig = {}, options: { host?: IndexContextHost; warn?: (message: string) => void } = {}) {
     this.config = resolveRuntimeConfig(config)
@@ -162,19 +167,12 @@ export class IndexContextRuntime {
     this.warn = options.warn ?? (() => {})
     this.archive = new ToolOutputArchive(join(this.config.dataDir, 'archive'))
     this.engine = new IndexContextEngine(
-      {
-        mode: this.config.mode,
-        hotWindowTurns: this.config.hotWindowTurns,
-        indexMaxChars: this.config.indexMaxChars,
-        maxSessions: this.config.maxSessions,
-        toolOutputMaxBytes: this.config.toolOutputMaxBytes,
-      },
+      this.config,
       this.archive,
       snapshot => {
         void this.trackSnapshotWrite(snapshot.sessionId, this.archive.writeSessionSnapshot(snapshot.sessionId, SNAPSHOT_NAME, snapshot))
       },
     )
-    this.host?.setSystemPrompt?.(renderIndexContextPrompt(this.config.indexMaxChars, this.config.strictGrounding))
   }
 
   // ─────────────────────── Snapshot persistence ───────────────────────
@@ -184,7 +182,11 @@ export class IndexContextRuntime {
       this.warn(`index-context: failed to write session snapshot for ${sessionId}: ${String(error)}`)
     })
     this.snapshotWrites.add(tracked)
-    void tracked.finally(() => { this.snapshotWrites.delete(tracked) })
+    this.latestSnapshotWrite.set(sessionId, tracked)
+    void tracked.finally(() => {
+      this.snapshotWrites.delete(tracked)
+      if (this.latestSnapshotWrite.get(sessionId) === tracked) this.latestSnapshotWrite.delete(sessionId)
+    })
     return tracked
   }
 
@@ -206,12 +208,18 @@ export class IndexContextRuntime {
     this.persistTimers.set(sessionId, timer)
   }
 
-  /** Restore one session from disk when it is not in memory yet. */
+  /**
+   * Restore one session from disk when it is not in memory yet. Public session
+   * entry points await this automatically; it remains exported for hosts that
+   * want to warm a session up front.
+   */
   ensureState(sessionId: string): Promise<void> {
     if (this.engine.hasSession(sessionId)) return Promise.resolve()
     let ready = this.stateReady.get(sessionId)
     if (ready === undefined) {
       ready = (async () => {
+        const pendingWrite = this.latestSnapshotWrite.get(sessionId)
+        if (pendingWrite !== undefined) await pendingWrite.catch(() => {})
         const snapshot = await this.archive.readSessionSnapshot(sessionId, SNAPSHOT_NAME)
         if (snapshot !== undefined) this.engine.restoreSession(snapshot)
       })()
@@ -238,7 +246,7 @@ export class IndexContextRuntime {
   private trackerOf(sessionId: string): SessionTracker {
     let tracker = this.trackers.get(sessionId)
     if (tracker === undefined) {
-      tracker = { callNames: new Map(), recalledTurnIds: [], rawCalls: new Map() }
+      tracker = {}
       this.trackers.set(sessionId, tracker)
     }
     return tracker
@@ -250,59 +258,43 @@ export class IndexContextRuntime {
    * `turn/end` finalizes the raw record, ingests it into the engine, and applies
    * the auto-archive decision. Every other event only updates the open turn
    * builder. Returns archive decisions so the host can react to them.
+   * Restores the session from disk first when it is not in memory yet.
    */
-  ingestEvent(sessionId: string, event: AdapterTurnEvent): TurnEventResult {
+  async ingestEvent(sessionId: string, event: AdapterTurnEvent): Promise<TurnEventResult> {
+    await this.ensureState(sessionId)
     const tracker = this.trackerOf(sessionId)
-    switch (event.type) {
-      case 'turn/start': {
-        const turnId = event.turn ?? 0
-        tracker.builder = createRawTurnBuilder(sessionId, turnId)
-        if (event.time !== undefined) tracker.builder.startedAt = event.time
-        tracker.recalledTurnIds = []
-        tracker.rawCalls.clear()
-        return { archivedTurnIds: [], pendingCheckpointTurns: [] }
+    if (event.type === 'turn/start') {
+      const turnId = event.turn ?? 0
+      const previous = tracker.builder
+      let archivedTurnIds: readonly number[] = []
+      if (previous !== undefined && previous.turnId !== turnId) {
+        archivedTurnIds = this.adoptPartialBuilder(sessionId, tracker)
+        if (archivedTurnIds.length > 0) this.persistSnapshot(sessionId)
       }
+      tracker.builder = createRawTurnBuilder(sessionId, turnId)
+      if (event.time !== undefined) tracker.builder.startedAt = event.time
+      return { archivedTurnIds, pendingCheckpointTurns: this.pendingTurns(sessionId) }
+    }
+    const builder = tracker.builder
+    if (builder === undefined) return { archivedTurnIds: [], pendingCheckpointTurns: this.pendingTurns(sessionId) }
+    if (event.turn !== undefined && event.turn !== builder.turnId) {
+      return { archivedTurnIds: [], pendingCheckpointTurns: this.pendingTurns(sessionId) }
+    }
+    switch (event.type) {
       case 'user/message':
       case 'assistant/message':
-      case 'tool/result': {
-        if (tracker.builder !== undefined) applyTurnEvent(tracker.builder, event)
-        if (event.type === 'tool/result') {
-          const recalled = tracker.rawCalls.get(event.callId ?? '')
-          if (recalled !== undefined && event.isError !== true) tracker.recalledTurnIds.push(recalled)
-        }
-        return { archivedTurnIds: [], pendingCheckpointTurns: [] }
-      }
+      case 'tool/result':
       case 'tool/call': {
-        const callId = event.callId ?? ''
-        if (event.toolName !== undefined) tracker.callNames.set(callId, event.toolName)
-        if (tracker.builder !== undefined) applyTurnEvent(tracker.builder, event)
-        if (event.toolName === 'get_turn_raw') {
-          try {
-            const parsed = JSON.parse(event.text ?? '{}') as { turn_id?: unknown }
-            if (typeof parsed.turn_id === 'number' && Number.isSafeInteger(parsed.turn_id) && parsed.turn_id > 0) {
-              tracker.rawCalls.set(callId, parsed.turn_id)
-            }
-          } catch {
-            // Malformed arguments never break ingestion.
-          }
-        }
-        return { archivedTurnIds: [], pendingCheckpointTurns: [] }
+        applyTurnEvent(builder, event)
+        return { archivedTurnIds: [], pendingCheckpointTurns: this.pendingTurns(sessionId) }
       }
       case 'turn/end': {
-        const builder = tracker.builder
         tracker.builder = undefined
-        if (builder === undefined) return { archivedTurnIds: [], pendingCheckpointTurns: [] }
         builder.endedAt = event.time
-        builder.recalledTurnIds = [...new Set(tracker.recalledTurnIds)].sort((a, b) => a - b)
-        if (builder.assistantTexts.length > 0) {
-          builder.finalAssistantText = builder.assistantTexts[builder.assistantTexts.length - 1]
-        }
         const record = finalizeRawTurn(builder)
-        tracker.recalledTurnIds = []
-        tracker.rawCalls.clear()
         let archivedTurnIds: readonly number[] = []
         try {
-          if (!this.engine.hasRawTurn(sessionId, record.turnId)) {
+          if (!this.engine.hasRawTurn(sessionId, record.turnId) || this.engine.isPartialTurn(sessionId, record.turnId)) {
             const decision = this.engine.ingestTurn(sessionId, record)
             archivedTurnIds = decision.turnIds
             if (decision.turnIds.length > 0) this.markPending(sessionId, decision.turnIds)
@@ -318,15 +310,34 @@ export class IndexContextRuntime {
         }
       }
       default:
-        return { archivedTurnIds: [], pendingCheckpointTurns: [] }
+        return { archivedTurnIds: [], pendingCheckpointTurns: this.pendingTurns(sessionId) }
     }
+  }
+
+  /** Close an open builder as a partial turn and ingest it (used on a new turn/start). */
+  private adoptPartialBuilder(sessionId: string, tracker: SessionTracker): readonly number[] {
+    const builder = tracker.builder
+    tracker.builder = undefined
+    if (builder === undefined || !builderHasContent(builder)) return []
+    const record = partialRecordOf(builder)
+    try {
+      if (!this.engine.hasRawTurn(sessionId, record.turnId)) {
+        const decision = this.engine.ingestTurn(sessionId, record)
+        if (decision.turnIds.length > 0) this.markPending(sessionId, decision.turnIds)
+        return decision.turnIds
+      }
+    } catch (error: unknown) {
+      this.warn(`index-context: partial turn adoption failed for session ${sessionId}: ${String(error)}`)
+    }
+    return []
   }
 
   /**
    * Adopt turns rebuilt from a host event log that were never live-ingested
    * (an interrupted turn without `turn/end`, or a turn from before mount).
    */
-  adoptMissingTurns(sessionId: string, events: readonly TurnEventInput[], options: { includeOpenTurn?: boolean } = {}): number[] {
+  async adoptMissingTurns(sessionId: string, events: readonly TurnEventInput[], options: { includeOpenTurn?: boolean } = {}): Promise<number[]> {
+    await this.ensureState(sessionId)
     const records = collectTurns(sessionId, events)
     const missing = records.filter(record => {
       if (this.engine.hasRawTurn(sessionId, record.turnId)) return false
@@ -354,11 +365,16 @@ export class IndexContextRuntime {
     if (TRANSIENT_READ_TOOLS.has(input.toolName)) return { archived: false, content: input.text }
     const bytes = Buffer.byteLength(input.text, 'utf8')
     if (bytes <= this.config.toolOutputMaxBytes) return { archived: false, content: input.text }
-    await this.ensureState(sessionId)
-    const decision = await this.serialize(sessionId, () => this.engine.ingestToolOutput(sessionId, input))
-    if (!decision.archived) return { archived: false, content: input.text }
-    this.persistSnapshot(sessionId)
-    return { archived: true, content: decision.content }
+    try {
+      await this.ensureState(sessionId)
+      const decision = await this.serialize(sessionId, () => this.engine.ingestToolOutput(sessionId, input))
+      if (!decision.archived) return { archived: false, content: input.text }
+      this.persistSnapshot(sessionId)
+      return { archived: true, content: decision.content }
+    } catch (error: unknown) {
+      this.warn(`index-context: tool output archiving failed for session ${sessionId}: ${String(error)}`)
+      return { archived: false, content: input.text }
+    }
   }
 
   // ─────────────────────── Pending freeze projection ───────────────────────
@@ -386,15 +402,102 @@ export class IndexContextRuntime {
 
   /**
    * Build the append-only checkpoint instruction for the pending freeze batch.
-   * Returns undefined when nothing is pending.
+   * Returns undefined when nothing is pending or the session cannot be restored.
    */
-  flushPending(sessionId: string): CheckpointInstruction | undefined {
+  async flushPending(sessionId: string): Promise<CheckpointInstruction | undefined> {
+    await this.ensureState(sessionId)
     const pending = this.pendingArchived.get(sessionId)
     if (pending === undefined || pending.size === 0) return undefined
     const turnIds = [...pending].sort((a, b) => a - b)
+    if (!this.engine.hasSession(sessionId)) {
+      this.pendingArchived.delete(sessionId)
+      return undefined
+    }
     const text = this.engine.renderBatchCheckpoint(sessionId, turnIds)
     this.pendingArchived.delete(sessionId)
     return { kind: 'checkpoint', reason: 'freeze', text, turnIds, replaceAllArchived: false }
+  }
+
+  /** Ask an optional host callback to backfill missing Tier-1 summaries. */
+  async backfillMissingSummaries(sessionId: string, signal?: AbortSignal): Promise<number> {
+    const hook = this.host?.summarizeTurn
+    if (hook === undefined) return 0
+    await this.ensureState(sessionId)
+    const turns = this.engine.fallbackPendingTurns(sessionId)
+    if (turns.length === 0) return 0
+    let replaced = 0
+    for (const turn of turns) {
+      if (aborted(signal)) break
+      try {
+        const text = await hook({
+          sessionId,
+          turn,
+          maxChars: this.engine.indexMaxChars,
+          ...signal === undefined ? {} : { signal },
+        })
+        if (aborted(signal)) break
+        if (text !== undefined && this.engine.backfillPendingSummary(sessionId, turn.turnId, text)) replaced += 1
+      } catch (error: unknown) {
+        if (aborted(signal)) throw error
+        this.warn(`index-context: turn summary backfill failed for turn ${turn.turnId}: ${String(error)}`)
+      }
+    }
+    if (replaced > 0) this.persistSnapshot(sessionId)
+    return replaced
+  }
+
+  /** Ask an optional host callback for one Tier-2 library index line. */
+  private async requestLibraryName(
+    sessionId: string,
+    keepResidentTurnIds: readonly number[],
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const hook = this.host?.summarizeLibrary
+    if (hook === undefined) return undefined
+    const kept = new Set(keepResidentTurnIds)
+    const turnIds = [...new Set([...this.engine.archivedTurns(sessionId), ...this.engine.hotTurns(sessionId)])]
+      .filter(turnId => !kept.has(turnId))
+      .sort((a, b) => a - b)
+    if (turnIds.length === 0) return undefined
+    const existing = this.engine.libraries(sessionId)
+    if (existing.length === 1
+      && existing[0].turnIds.length === turnIds.length
+      && existing[0].turnIds.every((turnId, index) => turnId === turnIds[index])) {
+      return undefined
+    }
+    const members = []
+    for (const turnId of turnIds) {
+      const summary = this.engine.summaryOf(sessionId, turnId)
+      if (summary !== undefined) members.push({ turnId, text: summary.text, recallCount: summary.recallCount })
+    }
+    if (members.length === 0) return undefined
+    try {
+      return await hook({
+        sessionId,
+        from: members[0].turnId,
+        to: members[members.length - 1].turnId,
+        members,
+        maxChars: this.engine.indexMaxChars,
+        ...signal === undefined ? {} : { signal },
+      })
+    } catch (error: unknown) {
+      if (aborted(signal)) throw error
+      this.warn(`index-context: library index summarization failed for session ${sessionId}: ${String(error)}`)
+      return undefined
+    }
+  }
+
+  /** Whether a collision pack would change nothing (same membership already packed). */
+  private isPackNoop(sessionId: string, keepResidentTurnIds: readonly number[]): boolean {
+    if (this.engine.hotTurns(sessionId).length > 0) return false
+    const libraries = this.engine.libraries(sessionId)
+    if (libraries.length !== 1) return false
+    const archived = this.engine.archivedTurns(sessionId)
+    const resident = new Set(keepResidentTurnIds.filter(turnId => archived.includes(turnId)))
+    const expected = archived.filter(turnId => !resident.has(turnId))
+    const library = libraries[0]
+    return expected.length === library.turnIds.length
+      && expected.every((turnId, index) => turnId === library.turnIds[index])
   }
 
   /**
@@ -403,24 +506,47 @@ export class IndexContextRuntime {
    * the interrupted open turn's summary resident, and return one merged
    * checkpoint instruction replacing the archived prefix.
    */
-  pack(sessionId: string, options: {
+  async pack(sessionId: string, options: {
     readonly logEvents?: readonly TurnEventInput[]
     readonly includeOpenTurn?: boolean
     readonly reason: 'overflow' | 'manual'
-  } = { reason: 'manual' }): PackResult {
-    const openTurn = options.logEvents === undefined ? undefined : openTurnOf(options.logEvents)
+    readonly signal?: AbortSignal
+  } = { reason: 'manual' }): Promise<PackResult> {
+    await this.ensureState(sessionId)
+    let openTurn = options.logEvents === undefined ? undefined : openTurnOf(options.logEvents)
     if (options.logEvents !== undefined) {
-      this.adoptMissingTurns(sessionId, options.logEvents, { includeOpenTurn: options.includeOpenTurn === true })
+      await this.adoptMissingTurns(sessionId, options.logEvents, { includeOpenTurn: options.includeOpenTurn === true })
     }
-    const packed = this.engine.packLibrary(
-      sessionId,
-      openTurn === undefined ? {} : { keepResidentTurnIds: [openTurn] },
-    )
-    if (packed.archivedTurnIds.length > 0) this.markPending(sessionId, packed.archivedTurnIds)
+    // Without a host log, recover the live open builder as a partial turn.
+    if (openTurn === undefined) {
+      const builder = this.trackers.get(sessionId)?.builder
+      if (builder !== undefined && builderHasContent(builder)) {
+        const partial = partialRecordOf(builder)
+        if (!this.engine.hasRawTurn(sessionId, partial.turnId)) {
+          this.engine.adoptTurns(sessionId, [partial])
+        }
+        if (options.includeOpenTurn === true) openTurn = partial.turnId
+      }
+    }
+    const keepResident = openTurn === undefined ? [] : [openTurn]
+    await this.backfillMissingSummaries(sessionId, options.signal)
+    if (aborted(options.signal)) return { compacted: false, retry: false }
+    if (this.isPackNoop(sessionId, keepResident)) {
+      this.pendingArchived.delete(sessionId)
+      return { compacted: false, retry: false }
+    }
+    const libraryName = await this.requestLibraryName(sessionId, keepResident, options.signal)
+    if (aborted(options.signal)) return { compacted: false, retry: false }
+    const packed = this.engine.packLibrary(sessionId, {
+      ...keepResident.length === 0 ? {} : { keepResidentTurnIds: keepResident },
+      ...libraryName === undefined ? {} : { libraryName },
+    })
     const checkpoint = this.buildCollisionCheckpoint(sessionId, options.reason)
     this.pendingArchived.delete(sessionId)
-    if (checkpoint === undefined) return { compacted: false, retry: false }
-    return { compacted: true, retry: options.reason === 'overflow', checkpoint }
+    await this.flushSession(sessionId)
+    const weights = packed.weights.length > 0 ? { weights: packed.weights } : {}
+    if (checkpoint === undefined) return { compacted: false, retry: false, ...weights }
+    return { compacted: true, retry: options.reason === 'overflow', checkpoint, ...weights }
   }
 
   private buildCollisionCheckpoint(sessionId: string, reason: 'overflow' | 'manual'): CheckpointInstruction | undefined {
@@ -451,9 +577,13 @@ export class IndexContextRuntime {
       if (entry.turnId >= beforeTurn) continue
       if (entry.toolName === undefined || !TRANSIENT_READ_TOOLS.has(entry.toolName)) continue
       if (entry.callId === undefined) continue
-      const key = `${sessionId}\u0000${entry.callId}`
-      if (this.foldedReads.has(key)) continue
-      this.foldedReads.add(key)
+      let folded = this.foldedReads.get(sessionId)
+      if (folded === undefined) {
+        folded = new Set()
+        this.foldedReads.set(sessionId, folded)
+      }
+      if (folded.has(entry.callId)) continue
+      folded.add(entry.callId)
       instructions.push({
         kind: 'fold-read',
         turnId: entry.turnId,
@@ -473,14 +603,18 @@ export class IndexContextRuntime {
    * pending freeze batch. Nothing proactive happens here: a collision pack only
    * runs on an explicit overflow or manual call.
    */
-  beforeStep(sessionId: string, options: {
+  async beforeStep(sessionId: string, options: {
     readonly turn: number
     readonly readResults?: readonly ReadResultRef[]
-  }): BeforeStepResult {
+    readonly signal?: AbortSignal
+  }): Promise<BeforeStepResult> {
+    await this.ensureState(sessionId)
+    const replaced = await this.backfillMissingSummaries(sessionId, options.signal)
+    if (replaced > 0) await this.flushSession(sessionId)
     const folds = options.readResults === undefined
       ? []
       : this.foldableReads(sessionId, options.turn, options.readResults)
-    const checkpoint = this.flushPending(sessionId)
+    const checkpoint = await this.flushPending(sessionId)
     const instructions: SurfaceInstruction[] = [...folds]
     if (checkpoint !== undefined) instructions.push(checkpoint)
     return {
@@ -495,50 +629,70 @@ export class IndexContextRuntime {
    * log, pack earlier turns into one library (the interrupted open turn's
    * summary stays resident), and return the merged checkpoint + `retry`.
    */
-  handleOverflow(sessionId: string, logEvents?: readonly TurnEventInput[]): PackResult {
+  async handleOverflow(sessionId: string, logEvents?: readonly TurnEventInput[], options: { readonly signal?: AbortSignal } = {}): Promise<PackResult> {
     return this.pack(sessionId, {
       ...logEvents === undefined ? {} : { logEvents },
       includeOpenTurn: true,
       reason: 'overflow',
+      ...options.signal === undefined ? {} : { signal: options.signal },
     })
   }
 
   /** Handle an explicit manual compaction request (e.g. `/compact`). */
-  compactNow(sessionId: string, logEvents?: readonly TurnEventInput[]): PackResult {
+  async compactNow(sessionId: string, logEvents?: readonly TurnEventInput[], options: { readonly signal?: AbortSignal } = {}): Promise<PackResult> {
     return this.pack(sessionId, {
       ...logEvents === undefined ? {} : { logEvents },
       includeOpenTurn: true,
       reason: 'manual',
+      ...options.signal === undefined ? {} : { signal: options.signal },
     })
   }
 
   // ─────────────────────── Disposal & unload ───────────────────────
 
-  /** Flush one session (if in memory) and drop all its in-memory bookkeeping. */
-  disposeSession(sessionId: string): void {
-    const timer = this.persistTimers.get(sessionId)
-    if (timer !== undefined) {
-      clearTimeout(timer)
-      this.persistTimers.delete(sessionId)
+  /**
+   * Wait for in-flight work, flush the session snapshot, and drop all of its
+   * in-memory bookkeeping. A session not in memory is left on disk untouched.
+   */
+  async disposeSession(sessionId: string): Promise<void> {
+    const clearTimer = (): void => {
+      const timer = this.persistTimers.get(sessionId)
+      if (timer !== undefined) {
+        clearTimeout(timer)
+        this.persistTimers.delete(sessionId)
+      }
     }
-    this.engine.evictSession(sessionId)
+    clearTimer()
+    const gate = this.gates.get(sessionId)
+    if (gate !== undefined) await gate.catch(() => {})
+    const ready = this.stateReady.get(sessionId)
+    if (ready !== undefined) await ready.catch(() => {})
+    clearTimer()
+    if (this.engine.hasSession(sessionId)) {
+      this.engine.evictSession(sessionId)
+      const write = this.latestSnapshotWrite.get(sessionId)
+      if (write !== undefined) await write
+    }
     this.trackers.delete(sessionId)
     this.stateReady.delete(sessionId)
-    this.gates.delete(sessionId)
+    if (this.gates.get(sessionId) === gate) this.gates.delete(sessionId)
     this.pendingArchived.delete(sessionId)
+    this.foldedReads.delete(sessionId)
   }
 
   /** Flush every in-memory session and await all queued snapshot writes. */
   async flushAll(): Promise<void> {
+    await Promise.all([...this.gates.values()].map(gate => gate.catch(() => {})))
     for (const timer of this.persistTimers.values()) clearTimeout(timer)
     this.persistTimers.clear()
-    for (const sessionId of this.engine.sessionIds()) void this.flushSession(sessionId)
+    await Promise.all(this.engine.sessionIds().map(sessionId => this.flushSession(sessionId)))
     await Promise.all([...this.snapshotWrites])
   }
 
   /** Unload the runtime: flush everything and clear all in-memory bookkeeping. */
   async unload(): Promise<void> {
     await this.flushAll()
+    this.engine.clearSessions()
     this.trackers.clear()
     this.stateReady.clear()
     this.gates.clear()
@@ -566,7 +720,8 @@ export class IndexContextRuntime {
         required: ['library_id'],
         additionalProperties: false,
       },
-      execute: (sessionId, rawArgs) => {
+      execute: async (sessionId, rawArgs) => {
+        await this.ensureState(sessionId)
         const args = asRecord(rawArgs)
         const libraryId = typeof args.library_id === 'string' ? args.library_id.trim() : ''
         const result = this.engine.openLibrary(sessionId, { libraryId })
@@ -586,13 +741,14 @@ export class IndexContextRuntime {
         required: ['turn_id'],
         additionalProperties: false,
       },
-      execute: (sessionId, rawArgs) => {
+      execute: async (sessionId, rawArgs) => {
         const args = asRecord(rawArgs)
-        const turnId = typeof args.turn_id === 'number' && Number.isSafeInteger(args.turn_id) ? args.turn_id : Number(args.turn_id)
-        if (!Number.isSafeInteger(turnId) || turnId <= 0) {
+        const turnId = parseTurnId(args.turn_id)
+        if (turnId === undefined) {
           return { found: false, text: 'turn_id must be a positive integer.' }
         }
         const offset = clampInt(args.offset, 1, 1, Number.MAX_SAFE_INTEGER)
+        await this.ensureState(sessionId)
         const page = this.engine.getTurnRaw(sessionId, turnId, { offset, limit: DEFAULT_READ_LINES })
         if (page === undefined) {
           return {
@@ -600,6 +756,9 @@ export class IndexContextRuntime {
             text: `Turn ${turnId} does not exist in this session's cold ledger. Turns still in the active hot window are already verbatim in your context.`,
           }
         }
+        // A successful read bumps the disk recall_count; persist it so a crash
+        // before the next turn/end does not lose the mechanical counter.
+        await this.flushSession(sessionId)
         const header = `[turn ${page.turnId} raw | lines ${page.offset}-${page.offset + Math.max(0, page.returnedLines - 1)} of ${page.totalLines}]`
         const footer = page.nextOffset === null
           ? 'End of turn.'
@@ -625,13 +784,14 @@ export class IndexContextRuntime {
         required: ['archive_id'],
         additionalProperties: false,
       },
-      execute: async (_sessionId, rawArgs) => {
+      execute: async (sessionId, rawArgs) => {
         const args = asRecord(rawArgs)
         const archiveId = typeof args.archive_id === 'string' ? args.archive_id.trim() : ''
         const offset = clampInt(args.offset, 1, 1, Number.MAX_SAFE_INTEGER)
         const limit = clampInt(args.limit, DEFAULT_ARCHIVE_LINES, 1, MAX_READ_LINES)
         const keyword = typeof args.keyword === 'string' ? args.keyword : undefined
         const result = await this.engine.readArchivedOutput(archiveId, {
+          sessionId,
           offset,
           limit,
           ...keyword === undefined ? {} : { keyword },
@@ -656,11 +816,6 @@ export class IndexContextRuntime {
     this.host?.registerTools?.(tools)
     return tools
   }
-}
-
-/** Whether a turn's final assistant text carries a `<turn_index>` block (for hosts hiding tags). */
-export function assistantTextHasTurnIndex(text: string): boolean {
-  return extractTurnIndex(text, Number.MAX_SAFE_INTEGER) !== undefined
 }
 
 export type { AdapterToolResult }

@@ -9,7 +9,7 @@
  * @module index-library-context/adapter/types
  */
 
-import type { IndexMode, TurnEventInput } from '../core/index.js'
+import type { IndexMode, RawTurnRecord, TurnEventInput } from '../core/index.js'
 
 /** Configuration accepted by the generic adapter runtime. */
 export interface IndexContextRuntimeConfig {
@@ -71,12 +71,42 @@ export interface AdapterToolResult {
   readonly text: string
 }
 
+/** One member Tier-1 summary offered to an optional library-index callback. */
+export interface LibrarySummaryMember {
+  readonly turnId: number
+  readonly text: string
+  readonly recallCount: number
+}
+
 /** Optional host hooks the runtime can call when mounted. */
 export interface IndexContextHost {
   /** Receive the system prompt section text (grounding rule + `<turn_index>` contract). */
   setSystemPrompt?(text: string): void
   /** Receive the adapter's host-neutral tool definitions to register with the host. */
   registerTools?(tools: readonly AdapterToolSpec[]): void
+  /**
+   * Optional one-shot model call that replaces the deterministic fallback for a
+   * missing Tier-1 summary (interrupted/cut-off turn) before it freezes.
+   * Returning undefined keeps the fallback.
+   */
+  summarizeTurn?(input: {
+    readonly sessionId: string
+    readonly turn: RawTurnRecord
+    readonly maxChars: number
+    readonly signal?: AbortSignal
+  }): Promise<string | undefined>
+  /**
+   * Optional one-shot model call that writes the Tier-2 library index line at
+   * pack time. Returning undefined keeps the deterministic digest fallback.
+   */
+  summarizeLibrary?(input: {
+    readonly sessionId: string
+    readonly from: number
+    readonly to: number
+    readonly members: readonly LibrarySummaryMember[]
+    readonly maxChars: number
+    readonly signal?: AbortSignal
+  }): Promise<string | undefined>
 }
 
 /**
@@ -143,6 +173,8 @@ export interface PackResult {
   /** True when an overflow was recovered and the host should retry the request. */
   readonly retry: boolean
   readonly checkpoint?: CheckpointInstruction
+  /** Mechanical `[库内回读权重: …]` line for ignorable pack metadata, when non-empty. */
+  readonly weights?: string
 }
 
 /** Normalized live event handed to the adapter (same vocabulary as core's log reducer). */

@@ -10,7 +10,7 @@
  *
  * @module index-library-context
  */
-export { IndexContextRuntime, resolveRuntimeConfig, defaultDataDir, SNAPSHOT_NAME, MAX_READ_LINES, DEFAULT_READ_LINES, DEFAULT_ARCHIVE_LINES, assistantTextHasTurnIndex } from './adapter/runtime.js'
+export { IndexContextRuntime, resolveRuntimeConfig, defaultDataDir, SNAPSHOT_NAME, MAX_READ_LINES, DEFAULT_READ_LINES, DEFAULT_ARCHIVE_LINES } from './adapter/runtime.js'
 export type {
   AdapterToolResult,
   AdapterToolSpec,
