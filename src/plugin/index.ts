@@ -30,6 +30,7 @@ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { SessionLogOffset } from '@deepseek-ai/dsh-session'
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store'
+import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-token-meter'
@@ -39,13 +40,15 @@ import { PROMPT_SECTION_NAME, renderIndexContextPrompt } from '../core/prompt.js
 import { extractTurnIndex } from '../core/summarizer.js'
 import { createRawTurnBuilder, finalizeRawTurn } from '../core/turn.js'
 import type { RawTurnBuilder } from '../core/turn.js'
+import { createLiveIndexContextOptions } from '../core/types.js'
 import type { RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
 import { IndexContextCompactionEngine } from './compaction.js'
-import { TOOL_OUTPUT_MAX_BYTES } from './config.js'
-import type { Config as IndexContextConfig } from './config.js'
+import { TOOL_OUTPUT_MAX_BYTES, readConfig, readOptionalText } from './config.js'
+import type { Config as IndexContextConfig, RuntimeConfig } from './config.js'
 import { foldTransientReads } from './folding.js'
 import { createStripTurnIndexProjection, STRIP_RECORD_TYPE } from './projection.js'
 import { createIndexContextTools } from './tools.js'
+import { collectIndexContextTurnDetail, collectIndexContextUiState, readIndexContextArchive } from './ui-state.js'
 
 export { Config } from './config.js'
 export type { Config as IndexContextConfig } from './config.js'
@@ -59,15 +62,19 @@ export const inject: string[] = ['sessions', 'tools', 'systemPrompt']
 /** Snapshot file name written inside the per-session archive directory. */
 const SNAPSHOT_NAME = 'index-session.json'
 
-/** Resolve the engine's dependency-free options from the public plugin Config. */
-function toOptions(config: IndexContextConfig): ResolvedIndexContextOptions {
-  return {
-    mode: config.mode ?? 'freeze',
-    hotWindowTurns: config.hotWindowTurns ?? 4,
-    indexMaxChars: config.indexMaxChars ?? 200,
+/**
+ * Build a live options view over the plugin Config. Cordis resolves every
+ * schema field to a volatile reference; each engine option read calls `.get()`
+ * so settings edits take effect without remounting the plugin.
+ */
+function toOptions(config: RuntimeConfig): ResolvedIndexContextOptions {
+  return createLiveIndexContextOptions(() => ({
+    mode: readConfig(config.mode, 'freeze'),
+    hotWindowTurns: readConfig(config.hotWindowTurns, 4),
+    indexMaxChars: readConfig(config.indexMaxChars, 200),
     toolOutputMaxBytes: TOOL_OUTPUT_MAX_BYTES,
-    maxSessions: config.maxSessions ?? 32,
-  }
+    maxSessions: readConfig(config.maxSessions, 32),
+  }))
 }
 
 /** Per-session ingestion bookkeeping kept outside the pure engine. */
@@ -90,6 +97,18 @@ interface AgentLike {
   readonly options?: { readonly provider?: string; readonly model?: string }
 }
 
+/** Minimal shape of the Host connection's exact Fetch-route registry. */
+interface ConnectionRouteLike {
+  readonly fetch: {
+    register(route: {
+      path: string
+      methods: string[]
+      requestBody: 'buffered'
+      fetch: (request: Request) => Promise<Response>
+    }): () => Promise<void>
+  }
+}
+
 /** Root data directory for per-session engine snapshots and tool-output archives. */
 function defaultDataRoot(): string {
   const fromEnv = process.env.DSH_HOME
@@ -104,7 +123,10 @@ function defaultDataRoot(): string {
  * @param config - validated plugin configuration.
  */
 export function apply(ctx: Context, config: IndexContextConfig = {}): void {
-  const options = toOptions(config)
+  // Cordis passes the schema's resolved RuntimeConfig (volatile references);
+  // a plain Config object also works because readConfig tolerates plain values.
+  const runtimeConfig = config as unknown as RuntimeConfig
+  const options = toOptions(runtimeConfig)
   const archive = new ToolOutputArchive(`${defaultDataRoot()}/archive`)
   const warn = (message: string): void => {
     try {
@@ -133,13 +155,27 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
 
   // `CompactionEngine` extends Cordis `Service`, so construction provides
   // `ctx.compaction` on this plugin's fiber and unload removes it automatically.
-  const compactEngine = new IndexContextCompactionEngine(ctx, engine, options)
+  const compactEngine = new IndexContextCompactionEngine(ctx, engine, options, () => ({
+    provider: readOptionalText(runtimeConfig.librarySummaryProvider),
+    model: readOptionalText(runtimeConfig.librarySummaryModel),
+  }))
 
-  // Strict grounding + <turn_index> output contract.
+  // The plugin ships its own configuration page on the Plugins page; tell an
+  // optional Settings service not to offer a schema-generated page for the
+  // same entry.
+  ctx.inject(['settings'], (child) => {
+    child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
+  })
+
+  // Strict grounding + <turn_index> output contract. The text is evaluated on
+  // every assembly so live settings edits update the prompt.
   ctx.effect(() => ctx.systemPrompt.section({
     name: PROMPT_SECTION_NAME,
     order: 250,
-    text: renderIndexContextPrompt(options.indexMaxChars, config.strictGrounding ?? true),
+    text: () => renderIndexContextPrompt(
+      readConfig(runtimeConfig.indexMaxChars, 200),
+      readConfig(runtimeConfig.strictGrounding, true),
+    ),
     interpolate: false,
   }), 'index-context system prompt section')
 
@@ -218,6 +254,58 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       if (gates.get(sessionId) === tail) gates.delete(sessionId)
     }
   }
+
+  // ─────────────────────── Browser view state routes ───────────────────────
+  // Exact Fetch routes on the shared /api channel (the connection service owns
+  // authentication and the Host/Origin trust fence). Optional: hosts without
+  // a browser never mount these routes.
+
+  ctx.inject(['connection'], (scoped) => {
+    const connection = (scoped as unknown as { connection: ConnectionRouteLike }).connection
+    const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
+    })
+    const register = (path: string, handler: (params: URLSearchParams) => Promise<Response>): void => {
+      scoped.effect(() => connection.fetch.register({
+        path,
+        methods: ['GET'],
+        requestBody: 'buffered',
+        fetch: async (request) => {
+          try {
+            return await handler(new URL(request.url).searchParams)
+          } catch (error) {
+            warn(`index-context: ${path} failed: ${String(error)}`)
+            return json({ error: 'internal error' }, 500)
+          }
+        },
+      }), `index-context: ${path}`)
+    }
+    register('/api/index-context/state', async (params) => {
+      const sessionId = params.get('sessionId')
+      if (sessionId === null || sessionId.length === 0) return json({ error: 'missing sessionId' }, 400)
+      await ensureState(sessionId)
+      const state = await collectIndexContextUiState(ctx, engine, sessionId)
+      return state === undefined ? json({ error: 'session not found' }, 404) : json(state)
+    })
+    register('/api/index-context/turn', async (params) => {
+      const sessionId = params.get('sessionId')
+      const rawTurn = params.get('turn')
+      if (sessionId === null || sessionId.length === 0) return json({ error: 'missing sessionId' }, 400)
+      const turnId = rawTurn !== null && /^\d+$/.test(rawTurn) ? Number(rawTurn) : Number.NaN
+      if (!Number.isSafeInteger(turnId) || turnId < 1) return json({ error: 'invalid turn' }, 400)
+      const detail = await collectIndexContextTurnDetail(ctx, archive, sessionId, turnId)
+      return detail === undefined ? json({ error: 'turn not found' }, 404) : json(detail)
+    })
+    register('/api/index-context/archive', async (params) => {
+      const sessionId = params.get('sessionId')
+      const archiveId = params.get('archiveId')
+      if (sessionId === null || sessionId.length === 0) return json({ error: 'missing sessionId' }, 400)
+      if (archiveId === null || archiveId.length === 0) return json({ error: 'missing archiveId' }, 400)
+      const content = await readIndexContextArchive(archive, sessionId, archiveId)
+      return content === undefined ? json({ error: 'archive not found' }, 404) : json(content)
+    })
+  })
 
   // ─────────────────────── Tool output truncation interceptor ───────────────────────
   // DSH compatibility layer: native harnesses truncate oversized tool output

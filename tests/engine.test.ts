@@ -4,7 +4,7 @@
 import { describe, expect, it } from 'vitest'
 import { IndexContextEngine, TRANSIENT_READ_TOOLS } from '../src/core/engine.js'
 import { ToolOutputArchive } from '../src/core/archive.js'
-import { hotWindowCapacity, resolveIndexContextOptions } from '../src/core/types.js'
+import { createLiveIndexContextOptions, hotWindowCapacity, resolveIndexContextOptions } from '../src/core/types.js'
 import type { IndexContextOptions } from '../src/core/types.js'
 import { makeTempDir, cleanupTempDir, makeRawTurn } from './helpers.js'
 
@@ -35,6 +35,29 @@ describe('IndexContextEngine: option resolution', () => {
     expect(hotWindowCapacity(freeze)).toBe(8)
     const rolling = resolveIndexContextOptions({ mode: 'rolling', hotWindowTurns: 4 })
     expect(hotWindowCapacity(rolling)).toBe(4)
+  })
+
+  it('live options resolve current configuration on every read', () => {
+    let current: IndexContextOptions = { mode: 'freeze', hotWindowTurns: 2, indexMaxChars: 100, maxSessions: 8 }
+    const live = createLiveIndexContextOptions(() => current)
+    const engine = new IndexContextEngine(live, new ToolOutputArchive(makeTempDir()))
+    expect(engine.mode).toBe('freeze')
+    expect(engine.hotWindowTurns).toBe(2)
+    expect(engine.hotWindowCapacity).toBe(4)
+    expect(engine.indexMaxChars).toBe(100)
+    expect(engine.toolOutputMaxBytes).toBe(2048)
+
+    current = { mode: 'rolling', hotWindowTurns: 5, indexMaxChars: 300, maxSessions: 1 }
+    expect(engine.mode).toBe('rolling')
+    expect(engine.hotWindowTurns).toBe(5)
+    expect(engine.hotWindowCapacity).toBe(5)
+    expect(engine.indexMaxChars).toBe(300)
+    expect(engine.options.maxSessions).toBe(1)
+
+    // Defaults apply on live reads just like at construction.
+    current = {}
+    expect(engine.mode).toBe('freeze')
+    expect(engine.indexMaxChars).toBe(200)
   })
 })
 

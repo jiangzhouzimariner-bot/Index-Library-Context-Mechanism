@@ -14,7 +14,7 @@
  *   section retired, message projection removed, no residual listeners.
  */
 import { afterEach, describe, expect, it } from 'vitest'
-import { Context } from '@deepseek-ai/cordis'
+import { Context, Service } from '@deepseek-ai/cordis'
 import * as plugin from '../src/index.js'
 import { Config as ConfigSchema } from '../src/plugin/config.js'
 import { IndexContextCompactionEngine } from '../src/plugin/compaction.js'
@@ -34,6 +34,16 @@ import {
 
 const harnesses: PluginTestHarness[] = []
 
+/** Unwrap schemastery volatile references into plain values. */
+function plainConfig(target: object): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(target).map(([key, value]) => [
+    key,
+    value !== null && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function'
+      ? (value as { get(): unknown }).get()
+      : value,
+  ]))
+}
+
 afterEach(async () => {
   while (harnesses.length > 0) await harnesses.pop()?.dispose()
 })
@@ -48,22 +58,42 @@ describe('plugin lifecycle: exports and Config schema', () => {
 
   it('Config applies documented defaults: mode=freeze, hotWindowTurns=4, indexMaxChars=200, strictGrounding=true, maxSessions=32', () => {
     const defaults = ConfigSchema({})
-    expect(defaults).toEqual({
+    expect(plainConfig(defaults)).toEqual({
       mode: 'freeze',
       hotWindowTurns: 4,
       indexMaxChars: 200,
       strictGrounding: true,
       maxSessions: 32,
+      librarySummaryProvider: undefined,
+      librarySummaryModel: undefined,
     })
+    // Every field is a live reference so settings edits apply without remounting.
+    for (const value of Object.values(defaults)) expect(typeof (value as { get?: unknown }).get).toBe('function')
+    // Every field carries schemastery's volatile meta so dsh-settings exposes it as a form.
+    const dict = (ConfigSchema as unknown as { dict: Record<string, { meta: { volatile?: boolean } }> }).dict
+    for (const key of ['mode', 'hotWindowTurns', 'indexMaxChars', 'strictGrounding', 'maxSessions', 'librarySummaryProvider', 'librarySummaryModel']) {
+      expect(dict[key]?.meta.volatile, `${key} must be volatile`).toBe(true)
+    }
   })
 
-  it('Config accepts both modes and custom numbers', () => {
-    expect(ConfigSchema({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 120, strictGrounding: false, maxSessions: 8 })).toEqual({
+  it('Config accepts both modes, custom numbers, and the library-summary route override', () => {
+    const resolved = ConfigSchema({
       mode: 'rolling',
       hotWindowTurns: 2,
       indexMaxChars: 120,
       strictGrounding: false,
       maxSessions: 8,
+      librarySummaryProvider: 'summary-provider',
+      librarySummaryModel: 'summary-model',
+    })
+    expect(plainConfig(resolved)).toEqual({
+      mode: 'rolling',
+      hotWindowTurns: 2,
+      indexMaxChars: 120,
+      strictGrounding: false,
+      maxSessions: 8,
+      librarySummaryProvider: 'summary-provider',
+      librarySummaryModel: 'summary-model',
     })
   })
 
@@ -150,6 +180,37 @@ describe('plugin lifecycle: load with real dsh services', () => {
     expect(rawParams).not.toContain('limit')
     const archive = ctx.tools.get('read_archived_output')
     expect(JSON.stringify(archive?.parameters)).toContain('archive_id')
+  })
+})
+
+describe('plugin lifecycle: optional Settings service integration', () => {
+  it('tells an optional Settings service to skip a schema-generated page (the plugin ships its own)', async () => {
+    class FakeSettings extends Service {
+      readonly policies: { presentation: { auto?: boolean }; owner: unknown }[] = []
+
+      constructor(ctx: Context) {
+        super(ctx, 'settings')
+      }
+
+      configure(presentation: { auto?: boolean }, owner: unknown): () => void {
+        this.policies.push({ presentation, owner })
+        return () => {}
+      }
+    }
+
+    const harness = await mountHarness(plugin, {}, { sessionId: 'settings-policy' })
+    harnesses.push(harness)
+    let fake: FakeSettings | undefined
+    const fiber = (harness.ctx.plugin as (...args: unknown[]) => unknown)({
+      name: 'test-fake-settings',
+      apply: (ctx: Context) => { fake = new FakeSettings(ctx) },
+    })
+    await (fiber as Promise<unknown>)
+    await new Promise(resolve => setTimeout(resolve, 0))
+    expect(fake).toBeDefined()
+    expect(fake?.policies).toHaveLength(1)
+    expect(fake?.policies[0]?.presentation).toEqual({ auto: false })
+    expect(fake?.policies[0]?.owner).toBeDefined()
   })
 })
 

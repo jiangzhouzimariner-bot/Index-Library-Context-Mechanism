@@ -92,6 +92,36 @@ function assertIntegerRange(name: string, value: number, min: number, max: numbe
   }
 }
 
+/** A resolved options view backed by live configuration; the engine keeps it instead of freezing a copy. */
+export type LiveIndexContextOptions = ResolvedIndexContextOptions
+
+const liveOptionViews = new WeakSet<object>()
+
+/**
+ * Build a live options view whose properties resolve the supplied configuration
+ * on every read. Used by the plugin adapter so volatile config edits take effect
+ * without remounting the engine.
+ * @param resolve - reads the current partial configuration.
+ * @returns a resolved-options-shaped view accepted by {@link IndexContextEngine}.
+ */
+export function createLiveIndexContextOptions(resolve: () => IndexContextOptions): LiveIndexContextOptions {
+  const current = (): ResolvedIndexContextOptions => resolveIndexContextOptions(resolve())
+  const view: LiveIndexContextOptions = {
+    get mode() { return current().mode },
+    get hotWindowTurns() { return current().hotWindowTurns },
+    get indexMaxChars() { return current().indexMaxChars },
+    get toolOutputMaxBytes() { return current().toolOutputMaxBytes },
+    get maxSessions() { return current().maxSessions },
+  }
+  liveOptionViews.add(view)
+  return view
+}
+
+/** Whether a value is a live options view created by {@link createLiveIndexContextOptions}. */
+export function isLiveIndexContextOptions(value: unknown): value is LiveIndexContextOptions {
+  return typeof value === 'object' && value !== null && liveOptionViews.has(value)
+}
+
 /**
  * The hot-window capacity of a mode.
  *
@@ -167,8 +197,14 @@ export interface TurnSummary {
 export interface LibraryRecord {
   /** Stable identity, e.g. `lib_1-8`. */
   readonly libraryId: string
-  /** High-density library name; this is what the resident prefix shows. */
+  /**
+   * High-density library index text; this is what the resident `<library_index>`
+   * line shows. Either the model-written library summary (packs performed by
+   * the plugin) or the deterministic highest-recall digest (fallback).
+   */
   readonly name: string
+  /** Where {@link name} came from: the model, or the deterministic fallback digest. */
+  readonly source?: 'model' | 'fallback'
   /** First covered turn id. */
   readonly from: number
   /** Last covered turn id. */

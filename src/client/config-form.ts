@@ -1,0 +1,126 @@
+/**
+ * Staged configuration form over the Host's `index-context` settings
+ * namespace. Shared by the Plugins page's `plugins.bundle.config` entry and
+ * its injection face (`useIndexContextForm`).
+ */
+
+import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import {
+  SettingsFormModel, settingsTextField,
+  type SettingsFieldSpec, type SettingsFieldState, type SettingsFormActions, type SettingsFormScope,
+  type SettingsFormShell,
+} from '@deepseek-ai/dsh-client-ui-primitives/client'
+
+/** Namespace of the index-context settings section. */
+export const INDEX_CONTEXT_NAMESPACE = 'index-context'
+
+/** Volatile fields of the `index-context` settings section. */
+export interface IndexContextSettings {
+  mode?: 'freeze' | 'rolling'
+  hotWindowTurns?: number
+  indexMaxChars?: number
+  strictGrounding?: boolean
+  maxSessions?: number
+  librarySummaryProvider?: string
+  librarySummaryModel?: string
+}
+
+/** What the configuration page renders. */
+export interface IndexContextFormState extends SettingsFormShell {
+  mode: SettingsFieldState
+  hotWindowTurns: SettingsFieldState
+  indexMaxChars: SettingsFieldState
+  strictGrounding: SettingsFieldState
+  maxSessions: SettingsFieldState
+  librarySummaryProvider: SettingsFieldState
+  librarySummaryModel: SettingsFieldState
+}
+
+/** The registration-side face the configuration page's slot entry injects. */
+export interface IndexContextFormFace extends SettingsFormActions {
+  hooks: {
+    /** Page snapshot bound by the renderer as useIndexContextForm. */
+    indexContextForm: SnapshotStore<IndexContextFormState>
+  }
+}
+
+/** An integer field: empty clears, and only a safe integer >= minimum is accepted. */
+function integerField(field: string, minimum: number): SettingsFieldSpec {
+  return {
+    field,
+    format: value => typeof value === 'number' ? String(value) : '',
+    parse: (text) => {
+      const trimmed = text.trim()
+      if (trimmed === '') return { kind: 'clear' }
+      if (!/^-?\d+$/.test(trimmed)) return undefined
+      const value = Number(trimmed)
+      return Number.isSafeInteger(value) && value >= minimum
+        ? { kind: 'set', value }
+        : undefined
+    },
+  }
+}
+
+const MODE_FIELD: SettingsFieldSpec = {
+  field: 'mode',
+  format: value => value === 'rolling' ? 'rolling' : 'freeze',
+  parse: (text) => {
+    if (text === 'freeze' || text === 'rolling') return { kind: 'set', value: text }
+    return undefined
+  },
+}
+
+const STRICT_GROUNDING_FIELD: SettingsFieldSpec = {
+  field: 'strictGrounding',
+  format: value => typeof value === 'boolean' ? String(value) : 'true',
+  parse: (text) => {
+    if (text === 'true') return { kind: 'set', value: true }
+    if (text === 'false') return { kind: 'set', value: false }
+    return undefined
+  },
+}
+
+/** Bridges the `index-context` scope onto the configuration page's staged form. */
+export class IndexContextFormController {
+  private readonly form: SettingsFormModel<IndexContextSettings>
+  private readonly store: SnapshotStore<IndexContextFormState>
+
+  /** @param scope - the bound settings scope for the `index-context` namespace. */
+  constructor(scope: SettingsFormScope<IndexContextSettings>) {
+    const specs: SettingsFieldSpec[] = [
+      MODE_FIELD,
+      integerField('hotWindowTurns', 1),
+      integerField('indexMaxChars', 16),
+      STRICT_GROUNDING_FIELD,
+      integerField('maxSessions', 1),
+      settingsTextField('librarySummaryProvider'),
+      settingsTextField('librarySummaryModel'),
+    ]
+    this.form = new SettingsFormModel<IndexContextSettings>(scope, specs)
+    this.store = this.form.bind(() => this.projection())
+  }
+
+  private projection(): IndexContextFormState {
+    return {
+      ...this.form.shell(),
+      mode: this.form.field('mode'),
+      hotWindowTurns: this.form.field('hotWindowTurns'),
+      indexMaxChars: this.form.field('indexMaxChars'),
+      strictGrounding: this.form.field('strictGrounding'),
+      maxSessions: this.form.field('maxSessions'),
+      librarySummaryProvider: this.form.field('librarySummaryProvider'),
+      librarySummaryModel: this.form.field('librarySummaryModel'),
+    }
+  }
+
+  /**
+   * Build the face the configuration page's slot registration injects.
+   * @returns the page's snapshot and its form actions.
+   */
+  inject(): IndexContextFormFace {
+    return { hooks: { indexContextForm: this.store }, ...this.form.actions() }
+  }
+
+  /** Release accepted-value subscriptions. */
+  dispose(): void { this.form.dispose() }
+}

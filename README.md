@@ -166,8 +166,8 @@ No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25
 
 | dimension | this plugin | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~2.05M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
-| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
+| operating path / count | **collision path**: ten turns need ~2.05M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, library index written by one LLM call, interrupted turn's summary kept resident → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
+| what compression does | pack: earlier summaries merge into one Tier-2 library whose index line is written by one LLM call over those summaries (deterministic digest fallback); earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 1.00M / 519k | 1.00M / 509k |
 | cumulative input | 5.19B | 5.12B |
 | uncached prefill | **46.9M** | 60.1M |
@@ -184,8 +184,8 @@ No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M
 
 | dimension | this plugin | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~6.05M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
-| what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
+| operating path / count | **collision path**: ten turns need ~6.05M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, library index written by one LLM call, interrupted turn's summary kept resident → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
+| what compression does | pack: earlier summaries merge into one Tier-2 library whose index line is written by one LLM call over those summaries (deterministic digest fallback); earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 999k / 523k | 997k / 509k |
 | cumulative input | 5.23B | 5.17B |
 | uncached prefill | **112.6M** | 160.3M |
@@ -205,8 +205,9 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   cuts both by 37% (3.15B vs 5.02B; 322M vs 509M). In regular development and extreme the
   mechanism runs on the collision path before scheduled pre-compaction can trigger; cumulative input is close
   to LLM compaction (5.19B vs 5.12B; 5.23B vs 5.17B), but uncached prefill is 22% / 30%
-  lower, the hit rate is 0.3 / 1.0 points higher, and no LLM summary calls are made
-  (saving 30M / 80M summary input tokens).
+  lower, the hit rate is 0.3 / 1.0 points higher, and each collision spends only one short
+  auxiliary call to write the library index (a few hundred input tokens) instead of
+  30M / 80M summary input tokens.
 - **Why light chat's hit rate is lower.** With one request per turn, a pre-compaction batch's
   rewrite near the front of the prompt is not amortized over 100 requests, so the hit rate
   is 77.1% against 96.1%. In the per-step workloads the same rewrite is amortized and the
@@ -215,7 +216,7 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 - **Across scenarios (same mechanism).** Scheduled pre-compaction needs `2n` turns to fit inside the window:
   with `n = 5` that means a net growth of ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Light
   chat (10k) and chat (40k) qualify; regular development (~205k) and extreme (~605k) do not,
-  so they run 22 / 70 zero-LLM collisions instead of 18 / 0 pre-compaction batches. The overflow
+  so they run 22 / 70 collisions instead of 18 / 0 pre-compaction batches. The overflow
   regimes sit at similar cumulative input because the "fill to ~1M, then reset" sawtooth
   averages ≈ `C/2`; what changes across scenarios is uncached prefill (7.6M → 46.9M →
   112.6M), hit rate (99.76% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output
@@ -272,10 +273,11 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   starts with `[回读: Turn 3, Turn 12]`. Once it enters the resident prefix a Tier-1 summary is
   never edited, reworded, reordered, or annotated with a changing score.
 - **Tier-2 — library (no parent).** A named grouping of a contiguous Tier-1 range: every member
-  summary is kept verbatim, and the library name is a deterministic concatenation of the
-  highest-recall summaries (zero LLM involvement). Libraries only merge **sideways** — there is
+  summary is kept verbatim, and the library index line is written at pack time by one
+  auxiliary model call over those member summaries (fallback: a deterministic concatenation
+  of the highest-recall summaries). Libraries only merge **sideways** — there is
   no directory above them. A library line is what stays resident in the prefix:
-  `lib_1-8 · turns 1-8 · <library name>`.
+  `lib_1-8 · turns 1-8 · <library index>`.
 
 ### Byte-locked prefix layout (no dynamic field before a summary)
 
@@ -310,11 +312,12 @@ The plugin deliberately has **no weight decay** and **no background re-sorting**
    increments only that turn's `recall_count` on disk. Expanding a library is a directory
    lookup and does not bump any single turn's counter. No old summary is rewritten; no
    score is ever printed in the resident prefix.
-3. **Collision-time only.** A library pack is a deterministic, zero-LLM merge: every
-   Tier-1 summary stays verbatim and is merged sideways into **one** library; the library
-   name is assembled from the highest-recall summaries, and the counters are snapshotted
-   as ignorable pack metadata (`[库内回读权重: …]`). Recall also orders tool output
-   (`open_library` lists the most recalled first).
+3. **Collision-time only.** A library pack happens only on a collision (context overflow
+   or `/compact`): every Tier-1 summary stays verbatim and is merged sideways into **one**
+   library; one auxiliary model call writes the library index line from those summaries
+   (falling back to the highest-recall digest when no route is available or the call fails),
+   and the counters are snapshotted as ignorable pack metadata (`[库内回读权重: …]`).
+   Recall also orders tool output (`open_library` lists the most recalled first).
 
 ### Window rotation
 
@@ -343,9 +346,10 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
    cannot silently destroy it. An unfinished turn that opened but recorded nothing is skipped; a
    recovered turn is flagged `partial` and its fallback summary ends with
    `(turn was interrupted before it finished)`.
-1. **Deterministic pack (earlier turns).** Every earlier Tier-1 summary, together with any
-   existing Tier-2 library, is merged sideways into **one** library; the library name is
-   ranked by the disk `recall_count` counters and no summary text is rewritten by an LLM.
+1. **Pack (earlier turns).** Every earlier Tier-1 summary, together with any existing
+   Tier-2 library, is merged sideways into **one** library; the library index line is
+   written by one auxiliary model call over those member summaries (fallback: ranked by the
+   disk `recall_count` counters), and no Tier-1 summary text is rewritten by an LLM.
    The interrupted open turn's summary is **not** folded into this library.
 2. **Raw → index.** Earlier hot turns still injected are pre-compacted into Tier-1
    summaries and folded into that library. The interrupted open turn is pre-compacted too, but its Tier-1
@@ -468,14 +472,26 @@ which this plugin provides.
 | --- | --- | --- | --- |
 | `mode` | `freeze` \| `rolling` | `freeze` | `freeze` is **scheduled pre-compaction**: the prefix stays byte-stable because the oldest `n` turns are pre-compacted in one batch when turn `2n` completes (then every `n` turns); `rolling` slides every turn (big drop in cache hits) |
 | `hotWindowTurns` | integer ≥ 1 | `4` | verbatim window size `n`; in scheduled pre-compaction mode the window holds `2n` turns and pre-compacts the oldest `n` at the end of turn `2n` (then every `n` turns) |
-| `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary |
+| `indexMaxChars` | integer ≥ 16 | `200` | hard character budget for one immutable Tier-1 summary and for the Tier-2 library index line |
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
 | `maxSessions` | integer ≥ 1 | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
+| `librarySummaryProvider` | string | unset | provider for the auxiliary call that writes the Tier-2 library index at pack time; empty follows the session's current routed provider (last routed request, then agent options); overrides independently of `librarySummaryModel` |
+| `librarySummaryModel` | string | unset | model id for the same Tier-2 library index call; empty follows the session's current routed model (last routed request, then agent options); overrides independently of `librarySummaryProvider` |
 
 Internal constant (not exposed in plugin Config): DSH compatibility tool-output archive
-threshold **2 KiB** (the engine option `toolOutputMaxBytes` still accepts overrides). Changing
-the config at runtime makes Cordis reload this plugin (a fresh engine and compaction backend)
-without duplicating tools or prompt sections.
+threshold **2 KiB** (the engine option `toolOutputMaxBytes` still accepts overrides).
+
+### Configuring in the dsh UI
+
+In the dsh web/desktop UI, open the **Plugins** page and select `dsh-plugin-index-context`.
+The configuration form edits all seven fields (`mode`, `hotWindowTurns`, `indexMaxChars`,
+`strictGrounding`, `maxSessions`, `librarySummaryProvider`, `librarySummaryModel`) and saves
+them to the profile patch (Host settings service, namespace `index-context`). Only **Save**
+writes — leaving the page discards staged edits; **Reset** restores the inherited/schema
+default. All Config fields are volatile, so saved edits take effect live on the running plugin
+without restarting the session or reloading the plugin; the system prompt, hot window, index
+character limit and library-summary model all read the current values. Editing the profile's
+`cordis.patch.yml` by hand still works.
 
 ---
 

@@ -46,6 +46,8 @@ import type { IndexContextEngine } from '../core/engine.js'
 import { collectTurns } from '../core/turn.js'
 import type { TurnEventInput } from '../core/turn.js'
 import type { LibraryRecord, RawTurnRecord, ResolvedIndexContextOptions } from '../core/types.js'
+import { summarizeLibraryIndex } from './library-summary.js'
+import type { LibrarySummaryMember } from './library-summary.js'
 import { PACK_RECORD_TYPE } from './projection.js'
 
 /**
@@ -170,17 +172,39 @@ function hasContent(record: RawTurnRecord): boolean {
     || record.toolResults.length > 0
 }
 
+/** Configured provider/model override for the model-written Tier-2 library index; empty fields follow the session route. */
+export interface LibrarySummaryRoute {
+  readonly provider?: string | undefined
+  readonly model?: string | undefined
+}
+
+/** Pick the first non-empty trimmed candidate. */
+function firstNonEmpty(...candidates: (string | undefined)[]): string | undefined {
+  for (const candidate of candidates) {
+    const value = candidate?.trim()
+    if (value !== undefined && value.length > 0) return value
+  }
+  return undefined
+}
+
 /** Session-isolated indexed-context compaction service (`ctx.compaction`). */
 export class IndexContextCompactionEngine extends CompactionEngine {
   private engine: IndexContextEngine
   private options: ResolvedIndexContextOptions
+  private readonly summaryRoute: () => LibrarySummaryRoute
   /** Archived turns per session that are not yet projected into a surface checkpoint. */
   private readonly pendingArchived = new Map<string, Set<number>>()
 
-  constructor(ctx: Context, engine: IndexContextEngine, options: ResolvedIndexContextOptions) {
+  constructor(
+    ctx: Context,
+    engine: IndexContextEngine,
+    options: ResolvedIndexContextOptions,
+    summaryRoute: () => LibrarySummaryRoute = () => ({}),
+  ) {
     super(ctx)
     this.engine = engine
     this.options = options
+    this.summaryRoute = summaryRoute
   }
 
   /** Read the current engine instance (used by the plugin adapter). */
@@ -322,10 +346,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const openTurn = findOpenTurnInSession(session)
     const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
     if (adopted.length > 0) this.markPending(sessionId, adopted)
-    const packed = this.engine.packLibrary(
-      sessionId,
-      openTurn === null ? {} : { keepResidentTurnIds: [openTurn] },
-    )
+    const keepResident = openTurn === null ? [] : [openTurn]
+    // Ask the routed model for the Tier-2 library index first; a failed or
+    // unavailable call falls back to the deterministic digest inside packLibrary.
+    const libraryName = await this.libraryIndexName(session, agent, keepResident, signal)
+    signal.throwIfAborted()
+    const packed = this.engine.packLibrary(sessionId, {
+      ...keepResident.length === 0 ? {} : { keepResidentTurnIds: keepResident },
+      ...libraryName === undefined ? {} : { libraryName },
+    })
     this.markPending(sessionId, packed.archivedTurnIds)
     return this.collisionFlush(session, packed, { signal })
   }
@@ -353,10 +382,15 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           const openTurn = findOpenTurnInSession(session)
           const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
           if (adopted.length > 0) this.markPending(sessionId, adopted)
-          const packed = this.engine.packLibrary(
-            sessionId,
-            openTurn === null ? {} : { keepResidentTurnIds: [openTurn] },
-          )
+          const keepResident = openTurn === null ? [] : [openTurn]
+          // Ask the routed model for the Tier-2 library index first; a failed or
+          // unavailable call falls back to the deterministic digest inside packLibrary.
+          const libraryName = await this.libraryIndexName(session, agent, keepResident, operationSignal)
+          operationSignal.throwIfAborted()
+          const packed = this.engine.packLibrary(sessionId, {
+            ...keepResident.length === 0 ? {} : { keepResidentTurnIds: keepResident },
+            ...libraryName === undefined ? {} : { libraryName },
+          })
           this.markPending(sessionId, packed.archivedTurnIds)
           const result = this.collisionFlush(session, packed, {
             signal: operationSignal,
@@ -379,6 +413,70 @@ export class IndexContextCompactionEngine extends CompactionEngine {
         'manual compaction requires an idle agent with no waking queued work',
         { cause: error },
       )
+    }
+  }
+
+  /** Log a non-fatal diagnostic without letting logging break compaction. */
+  private warn(message: string): void {
+    try {
+      this.ctx.logger.warn(message)
+    } catch {
+      // Diagnostics must never break compaction.
+    }
+  }
+
+  /**
+   * Ask the routed model for the Tier-2 library index text covering every
+   * summary the upcoming pack folds into the library: frozen summaries plus
+   * still-pending hot turns, minus the resident exception.
+   *
+   * @returns clean model text, or undefined when no route is available, there
+   *   are no members, or the call fails; the deterministic digest is the fallback.
+   * @throws the abort reason when the compaction signal is aborted.
+   */
+  private async libraryIndexName(
+    session: Session,
+    agent: CompactionAgentContext,
+    keepResidentTurnIds: readonly number[],
+    signal?: AbortSignal,
+  ): Promise<string | undefined> {
+    const sessionId = String(session.id)
+    const kept = new Set(keepResidentTurnIds)
+    const turnIds = [...new Set([...this.engine.archivedTurns(sessionId), ...this.engine.hotTurns(sessionId)])]
+      .filter(turnId => !kept.has(turnId))
+      .sort((a, b) => a - b)
+    const members: LibrarySummaryMember[] = []
+    for (const turnId of turnIds) {
+      const summary = this.engine.summaryOf(sessionId, turnId)
+      if (summary === undefined) continue
+      members.push({ turnId, text: summary.text, recallCount: summary.recallCount })
+    }
+    if (members.length === 0) return undefined
+    // Configured override first; then the last routed request records the
+    // session's live route, and the agent's options are the fallback when the
+    // log carries no request header yet.
+    const override = this.summaryRoute()
+    const route = session.requestHeader()?.config
+    const provider = firstNonEmpty(override.provider, route?.provider, agent.options.provider)
+    const model = firstNonEmpty(override.model, route?.model, agent.options.model)
+    if (provider === undefined || model === undefined) return undefined
+    try {
+      const name = await summarizeLibraryIndex(this.ctx, {
+        sessionId: session.id,
+        provider,
+        model,
+        from: members[0].turnId,
+        to: members[members.length - 1].turnId,
+        members,
+        maxChars: this.engine.indexMaxChars,
+        ...signal === undefined ? {} : { signal },
+      })
+      signal?.throwIfAborted()
+      return name
+    } catch (error: unknown) {
+      if (signal?.aborted === true) throw error
+      this.warn(`index-context: library index summarization failed, using deterministic digest: ${String(error)}`)
+      return undefined
     }
   }
 
@@ -516,9 +614,10 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       ...options.sourceCommandId === undefined ? {} : { sourceCommandId: options.sourceCommandId },
       ...options.signal === undefined ? {} : { signal: options.signal },
     })
-    // Record the mechanical recall-weight snapshot this deterministic pack carried
-    // (the `[库内回读权重: …]` line). It is ignorable metadata only: no LLM
-    // summarization happens and it never enters the resident prefix.
+    // Record the mechanical recall-weight snapshot this pack carried (the
+    // `[库内回读权重: …]` line). It is ignorable metadata only: Tier-1 summaries
+    // stay verbatim, the library index may be model-written (with the
+    // deterministic digest as fallback), and the weights never enter the prefix.
     const merged = packed.packedLibraries[0] ?? libraries[0]
     if (merged !== undefined) {
       try {

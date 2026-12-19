@@ -10,8 +10,8 @@
  *   A library has no parent; libraries only merge sideways.
  * - **Active hot window**: the most recent turns, kept verbatim.
  * - **Disk recall metadata**: a per-turn `recall_count` that never appears in the
- *   resident prefix; it only ranks tool output and feeds the deterministic library
- *   name, and is snapshotted as ignorable metadata when a library is packed.
+ *   resident prefix; it only ranks tool output and feeds the fallback library
+ *   digest, and is snapshotted as ignorable metadata when a library is packed.
  *
  * Two rules keep the KV-cache prefix intact:
  * 1. the resident text for a given archive state is a pure function of the frozen
@@ -27,8 +27,10 @@ import {
   extractKeywords,
   generateTurnSummary,
   hardTruncateChars,
+  normalizeSummaryText,
   RECALL_ANCHOR_OPEN,
   renderTurnSummaryTag,
+  sanitizeSummaryBody,
   uniqueToolNames,
 } from './summarizer.js'
 import { paginateLines, renderRawTurnText } from './turn.js'
@@ -38,6 +40,7 @@ import {
   DEFAULT_MAX_SESSIONS,
   DEFAULT_TOOL_OUTPUT_MAX_BYTES,
   hotWindowCapacity,
+  isLiveIndexContextOptions,
   resolveIndexContextOptions,
 } from './types.js'
 import type {
@@ -165,6 +168,12 @@ export interface PackLibraryOptions {
    * interrupted turn's summary remains visible after the retry.
    */
   readonly keepResidentTurnIds?: readonly number[]
+  /**
+   * Model-written Tier-2 library index text. Normalized, sanitized and bounded
+   * to `indexMaxChars` before it enters the record. When omitted or empty, the
+   * deterministic highest-recall digest is used instead.
+   */
+  readonly libraryName?: string
 }
 
 /** Result of one full context-overflow pack. */
@@ -201,7 +210,7 @@ export class IndexContextEngine {
    * @param onEvict - optional listener that receives the snapshot of a session evicted by `maxSessions`.
    */
   constructor(options: IndexContextOptions = {}, archive?: ToolOutputArchive, onEvict?: SessionEvictionListener) {
-    this.options = resolveIndexContextOptions(options)
+    this.options = isLiveIndexContextOptions(options) ? options : resolveIndexContextOptions(options)
     this.archive = archive ?? new ToolOutputArchive(defaultArchiveRoot())
     this.onEvict = onEvict
   }
@@ -536,8 +545,11 @@ export class IndexContextEngine {
    * merge into the library while that turn's Tier-1 summary stays resident in
    * the checkpoint so the model can continue after the retry.
    *
+   * `libraryName` carries the model-written Tier-2 index line when the caller
+   * obtained one; otherwise the deterministic highest-recall digest is used.
+   *
    * @param sessionId - owning session.
-   * @param options - optional resident-turn exception.
+   * @param options - optional resident-turn exception and model library index.
    * @returns the packed library, the frozen turns, the resident turns, and the remaining hot turns.
    */
   packLibrary(sessionId: string, options: PackLibraryOptions = {}): PackOutcome {
@@ -577,9 +589,11 @@ export class IndexContextEngine {
     }
     const turnIds = libraryRecords.map(record => record.turnId)
     const recallCount = turnIds.reduce((sum, turnId) => sum + (state.recall.get(turnId) ?? 0), 0)
+    const providedName = options.libraryName === undefined ? '' : this.boundedLibraryName(options.libraryName)
     const library: LibraryRecord = Object.freeze({
       libraryId: libraryIdOf(turnIds),
-      name: this.libraryName(state, libraryRecords),
+      name: providedName.length > 0 ? providedName : this.libraryName(state, libraryRecords),
+      source: providedName.length > 0 ? 'model' : 'fallback',
       from: turnIds[0] as number,
       to: turnIds[turnIds.length - 1] as number,
       turnIds: Object.freeze(turnIds),
@@ -599,12 +613,20 @@ export class IndexContextEngine {
     }
   }
 
+  /** Bound a caller-supplied library index line to one sanitized, single-line entry. */
+  private boundedLibraryName(name: string): string {
+    const clean = normalizeSummaryText(name)
+    if (clean.length === 0) return ''
+    return hardTruncateChars(sanitizeSummaryBody(clean), this.options.indexMaxChars)
+  }
+
   /**
-   * High-density library name: the highest-recall summaries, condensed.
+   * Deterministic fallback library digest: the highest-recall summaries, condensed.
    *
    * Ranking is by disk recall count first (the same mechanical signal the
    * pack prompt carries), then by summary length, then by turn id — so the
-   * library name always points at what the agent actually re-read.
+   * fallback library digest always points at what the agent actually re-read.
+   * Used when no model-written library index is supplied.
    */
   private libraryName(state: MutableSessionState, records: readonly FrozenSummaryRecord[]): string {
     const recallOf = (record: FrozenSummaryRecord): number => state.recall.get(record.turnId) ?? 0
@@ -612,16 +634,17 @@ export class IndexContextEngine {
       .sort((a, b) => recallOf(b) - recallOf(a) || b.chars - a.chars || a.turnId - b.turnId)
       .slice(0, 3)
     const budget = Math.max(24, Math.min(72, Math.floor(this.options.indexMaxChars * 0.45)))
-    return ranked.map(record => condenseSummaryText(record.text, budget)).join(' / ')
+    const digest = ranked.map(record => condenseSummaryText(record.text, budget)).join(' / ')
+    return hardTruncateChars(digest, this.options.indexMaxChars)
   }
 
   /**
    * Render the recall-weight snapshot recorded when a library is packed.
    *
-   * The pack is a deterministic, zero-LLM merge: Tier-1 summaries are kept
-   * verbatim and the library name is ranked by recall counts. This weight line
-   * is stored as ignorable pack metadata (never part of the resident prefix and
-   * never sent to a model).
+   * Tier-1 summaries are kept verbatim; the fallback library digest is ranked
+   * by these recall counts and the model-written library summary is given the
+   * same counters as a ranking hint. This weight line is stored as ignorable
+   * pack metadata (never part of the resident prefix and never sent to a model).
    * @param sessionId - owning session.
    * @returns the weight line, or an empty string when nothing was recalled.
    */
@@ -946,6 +969,7 @@ export class IndexContextEngine {
         state.libraries.push(Object.freeze({
           libraryId: library.libraryId,
           name: typeof library.name === 'string' ? library.name : '',
+          source: library.source === 'model' ? 'model' : 'fallback',
           from: library.from,
           to: library.to,
           turnIds: Object.freeze([...library.turnIds]),
