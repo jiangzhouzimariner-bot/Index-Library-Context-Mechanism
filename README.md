@@ -29,12 +29,17 @@ The full mechanism relies on two primitives a host harness should provide:
    and is then folded to a tiny placeholder, so a retrieval never permanently inflates
    the context.
 
-If a host has neither, the adapter layer in `src/adapter` emulates both:
+Hosts can adapt the engine to their own runtime: `src/core` exposes open, host-neutral
+interfaces, and the `src/adapter` layer in this branch is a generic reference adapter that
+emulates both primitives when a host provides neither:
 
 | primitive | how the adapter emulates it | residual gap |
 | --- | --- | --- |
 | oversized tool output → disk | `guardToolOutput` archives any non-retrieval tool output over **2 KiB** (configurable) and returns a compact placeholder with head/tail previews; `read_archived_output` pages it back | the placeholder still carries about 1.6 KiB of head/tail preview; very large outputs still cost a little context |
 | `ephemeral` read-back | `beforeStep` returns `fold-read` instructions; once the host applies them, `open_library` / `get_turn_raw` / `read_archived_output` results become placeholders **on the next turn** | the full page is visible for one turn, and the model can re-read it |
+
+The host-facing interfaces are intentionally open: users can adapt the engine and adapter to
+their own harness, and more suitable adaptations for popular harnesses will be provided.
 
 **Consequence:** the design holds up well for long conversations of ordinary messages
 and normal-sized tool calls. It **can still blow the window within a few turns** if the
@@ -232,6 +237,9 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 ![Lifecycle flow](docs/flow.svg)
 
 ### The two tiers (never inverted)
+
+**Note:** the dedicated per-turn summary-model mechanism is not implemented yet, so the main
+model itself summarizes each turn's index through the `<turn_index>` block.
 
 - **Tier-1 — immutable single-turn summary.** Written once per turn from the model's
   `<turn_index>` block (fallback: a deterministic extractor; an unfinished turn recovered
@@ -511,10 +519,10 @@ smoke import of the built entries on Node 22 and 24.
 
 | file | invariant |
 | --- | --- |
-| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, options validation |
+| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, live options, backfill/library provenance and malformed-snapshot hardening |
 | `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
 | `tests/summarizer.test.ts` | `<turn_index>` extraction, sanitization before truncation, bounded `[回读]` anchors, interrupted marker, fallback/backfill composition |
-| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, live options, backfill/library provenance and malformed-snapshot hardening |
+| `tests/prompt.test.ts` | grounding rule includes the legacy archive reader by default; the open capability option omits it for hosts with native output handling |
 | `tests/adapter.test.ts` | host-neutral runtime: turn ingestion, pre-compaction batch checkpoints, overflow/manual packs, tool-output guard, transient read folding, tool execution, snapshot persistence |
 | `tests/adapter-lifecycle.test.ts` | lazy restore across ingest/tools/beforeStep/pack, persistence after packs/reads/eviction, completed partial turns, host backfill/library hooks, cross-session archive denial, event ownership, dispose race, pending batches |
 

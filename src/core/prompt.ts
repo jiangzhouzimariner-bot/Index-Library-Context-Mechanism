@@ -31,12 +31,24 @@ export function renderTurnIndexContract(indexMaxChars: number): string {
   ].join('\n')
 }
 
+/** Optional capabilities mentioned by the generic grounding rule. */
+export interface GroundingRuleOptions {
+  /**
+   * Whether this host still exposes the legacy compatibility-layer archive
+   * reader. Defaults to `true` for backwards compatibility with generic hosts;
+   * harnesses with native spill handling pass `false` so the prompt never
+   * mentions a tool that is not registered.
+   */
+  readonly archiveReader?: boolean
+}
+
 /**
  * Render the non-negotiable anti-hallucination / grounding rule.
+ * @param options - optional host capabilities.
  * @returns system prompt section text.
  */
-export function renderGroundingRule(): string {
-  return [
+export function renderGroundingRule(options: GroundingRuleOptions = {}): string {
+  const lines = [
     '## Strict Grounding Rule (non-negotiable)',
     '',
     'Earlier turns outside the active hot window survive only as immutable Tier-1 turn summaries; many of them are folded into Tier-2 libraries whose library names are resident in the prefix. Full raw records live in the lossless cold ledger.',
@@ -44,13 +56,26 @@ export function renderGroundingRule(): string {
     'If a detail is not shown verbatim in the current hot window or in a resident summary:',
     '- call `open_library` with the `library_id` resident in the `<library_index>` block to expand that library and read every Tier-1 turn summary inside it;',
     '- call `get_turn_raw` with the `turn_id` to read the lossless raw messages and tool calls of one turn;',
-    '- call `read_archived_output` with the `archive_id` (optional `offset` / `limit` / `keyword`) to page through an oversized tool output archived to disk.',
-    'State only details you have verified directly in the current context or through those tools. If a record does not exist, say so instead of inventing it.',
-  ].join('\n')
+  ]
+  if (options.archiveReader !== false) {
+    lines.push('- call `read_archived_output` with the `archive_id` (optional `offset` / `limit` / `keyword`) to page through an oversized tool output archived to disk.')
+  }
+  lines.push('State only details you have verified directly in the current context or through those tools. If a record does not exist, say so instead of inventing it.')
+  return lines.join('\n')
 }
 
-/** Combined system prompt section text for the plugin. */
-export function renderIndexContextPrompt(indexMaxChars: number, strictGrounding = true): string {
+/**
+ * Combined system prompt section text for the plugin.
+ * @param indexMaxChars - configured hard character limit.
+ * @param strictGrounding - whether to include the grounding rule.
+ * @param options - optional host capabilities for the grounding rule.
+ * @returns system prompt section text.
+ */
+export function renderIndexContextPrompt(
+  indexMaxChars: number,
+  strictGrounding = true,
+  options: GroundingRuleOptions = {},
+): string {
   const contract = renderTurnIndexContract(indexMaxChars)
-  return strictGrounding ? [renderGroundingRule(), '', contract].join('\n') : contract
+  return strictGrounding ? [renderGroundingRule(options), '', contract].join('\n') : contract
 }
