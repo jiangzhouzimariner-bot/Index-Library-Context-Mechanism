@@ -88,9 +88,9 @@ regime changes.
 
 - Context limit **1,000,000 tokens**; tool definitions **20,000 tokens** (constant prefix),
   **1,000 tokens** in the light-chat scenario.
-- **Light chat is one request per turn** — 100 turns = 100 requests — because it has no
-  tool-call loop. **Chat, regular development and extreme keep 100 turns × 100 steps** =
-  10,000 requests, one request per step.
+- **Light chat and chat are one request per turn** — 100 turns = 100 requests each —
+  because neither has a per-step tool loop. **Regular development and extreme keep
+  100 turns × 100 steps** = 10,000 requests, one request per step.
 - **scheduled pre-compaction mode (`mode: freeze`), `hotWindowTurns: 4`** (window capacity
   `2n = 8` turns; first pre-compaction batch at the end of turn 8), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
   ≈ 1.6 KiB ≈ 0.4k tokens).
@@ -98,8 +98,8 @@ regime changes.
   context. Archived-output read-backs (`open_library` / `get_turn_raw` /
   `read_archived_output`) are **transient**: visible in the turn that issued them, folded
   to compact placeholders at the next turn's pre-step. In the per-step workloads that fold
-  is spread across the turn's 100 steps; in light chat it lands at the next turn's single
-  request. "Net" is the context growth per turn after that fold.
+  is spread across the turn's 100 steps; in light chat and chat it lands at the next
+  turn's single request. "Net" is the context growth per turn after that fold.
 - Batch counts count pre-compaction batches whose checkpoint is observed by a later request;
   a batch triggered at the end of the final turn (turn 100) has no following request to observe it.
 - Prefix cache hit = longest common prefix with the previous request's prompt (ideal
@@ -126,7 +126,7 @@ Workloads (visible tokens per turn):
 | scenario | cumulative input (this library / conventional) | cost-equivalent (this library / conventional) | uncached prefill (this library / conventional) | KV hit rate (this library / conventional) | compression path |
 | --- | --- | --- | --- | --- | --- |
 | Light chat | **7.10M** / 50.61M (43.50M less) | **2.45M** / 6.86M (4.41M less) | **1.93M** / 2.00M (0.06M less) | 72.8% / **96.1%** | 23 batches / 0 overflows; 1 full compaction |
-| Chat | **2.60B** / 5.02B (2.42B less) | **267M** / 509M (242M less) | **7.70M** / 8.04M (0.33M less) | 99.70% / **99.84%** | 23 batches / 0 overflows; 4 full compactions |
+| Chat | **28.02M** / 54.72M (26.70M less) | **9.74M** / 12.65M (2.91M less) | **7.71M** / 7.98M (0.27M less) | 72.5% / **85.4%** | 23 batches / 0 overflows; 4 full compactions |
 | Regular development | 5.19B / **5.12B** (this library 71.3M more) | **561M** / 566M (4.74M less) | **46.9M** / 60.1M (13.2M less) | **99.10%** / 98.83% | 22 collision packs; 30 full compactions |
 | Extreme | 5.23B / **5.17B** (this library 63.1M more) | **624M** / 661M (36.6M less) | **112.6M** / 160.3M (47.7M less) | **97.85%** / 96.90% | 70 collision packs; 81 full compactions |
 
@@ -149,22 +149,22 @@ Bold marks the lower number for cumulative input, cost-equivalent, and uncached 
 
 No-compaction full context: overflows at turn 100 (99 requests done; 49.6M cumulative input).
 
-### Table 2 — Chat (40k per turn, 100 turns × 100 steps)
+### Table 2 — Chat (40k per turn, one request per turn)
 
 | metric | this library | conventional LLM compaction | direct comparison |
 | --- | --- | --- | --- |
 | operating path / count | **23 pre-compaction batches, 0 overflows** | 4 full compactions | this library only appends new checkpoint nodes; conventional rewrites history 4 times |
 | what happens during compression | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten | this library keeps the original turns; conventional keeps only the summary |
-| peak / average prompt | **353k / 260k** | 1.00M / 501k | peak 647k lower, average 241k lower |
-| cumulative input | **2.60B** | 5.02B | 2.42B less, about half |
-| uncached prefill | **7.70M** | 8.04M | 0.33M less, essentially flat |
-| KV hit rate | 99.70% | **99.84%** | essentially flat |
+| peak / average prompt | **353.8k / 280k** | 986k / 508k | peak 632k lower, average 228k lower |
+| cumulative input | **28.02M** | 54.72M | 26.70M less; conventional is 1.95× this library |
+| uncached prefill | **7.71M** | 7.98M | 0.27M less, essentially flat |
+| KV hit rate | 72.5% | **85.4%** | conventional is higher |
 | model output | **2.00M** | 2.02M (includes 20k summaries) | 20k less |
-| input + output | **2.60B** | 5.02B | 2.42B less, about half |
-| cost-equivalent (cache at 0.1×) | **267M** | 509M | 242M less, about half |
+| input + output | **30.02M** | 56.74M | 26.72M less; conventional is 1.89× this library |
+| cost-equivalent (cache at 0.1×) | **9.74M** | 12.65M | 2.91M less; conventional is 1.3× this library |
 | detail retention | lossless cold ledger, pageable by turn | details outside the summary are lost | this library can page back any full raw turn |
 
-No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25B cumulative input).
+No-compaction full context: overflows at turn 25 (24 requests done; 12.48M cumulative input).
 
 ### Table 3 — Regular development (300k per turn, ~205k net, 100 turns × 100 steps)
 
@@ -205,7 +205,7 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 **Within one scenario: this library vs conventional LLM compaction**
 
 - **Light chat.** Cumulative input 7.10M vs 50.61M (43.50M less; conventional is 7.1× this library); cost-equivalent 2.45M vs 6.86M (4.41M less; conventional is 2.8× this library). The hit rate is higher for conventional (96.1% vs 72.8%): with one request per turn, a pre-compaction batch rewrite near the front is not amortized across many requests.
-- **Chat.** Cumulative input 2.60B vs 5.02B (2.42B less, about half); cost-equivalent 267M vs 509M (242M less, about half); hit rates are essentially flat (99.70% vs 99.84%).
+- **Chat.** One request per turn: cumulative input 28.02M vs 54.72M (26.70M less; conventional is 1.95× this library); cost-equivalent 9.74M vs 12.65M (2.91M less; conventional is 1.3× this library). The hit rate is higher for conventional (85.4% vs 72.5%); like light chat, the pre-compaction rewrite is not amortized across many requests.
 - **Regular development.** Cumulative input 5.19B vs 5.12B (this library 71.3M more, essentially flat); uncached prefill 46.9M vs 60.1M (13.2M less); cost-equivalent 561M vs 566M (4.74M less); compaction events 22 vs 30 (8 fewer).
 - **Extreme.** Cumulative input 5.23B vs 5.17B (this library 63.1M more, essentially flat); uncached prefill 112.6M vs 160.3M (47.7M less); cost-equivalent 624M vs 661M (36.6M less); compaction events 70 vs 81 (11 fewer).
 
@@ -213,8 +213,8 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 
 - Light chat and chat carry 10k / 40k tokens per turn and fit `2n = 8` turns in the window, so they follow scheduled pre-compaction: 0 overflows, 23 batches each.
 - Regular development and extreme carry ~205k / ~605k net tokens per turn, which does not fit in `2n = 8` turns, so they follow collision packs: 22 / 70 overflows.
-- Cumulative input: this library 7.10M → 2.60B → 5.19B → 5.23B; conventional 50.61M → 5.02B → 5.12B → 5.17B.
-- Cost-equivalent: this library 2.45M → 267M → 561M → 624M; conventional 6.86M → 509M → 566M → 661M.
+- Cumulative input: this library 7.10M → 28.02M → 5.19B → 5.23B; conventional 50.61M → 54.72M → 5.12B → 5.17B.
+- Cost-equivalent: this library 2.45M → 9.74M → 561M → 624M; conventional 6.86M → 12.65M → 566M → 661M.
 
 **Other conditions**
 
