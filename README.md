@@ -72,16 +72,7 @@ windows. Scheduled pre-compaction batches only run when `2n` turns fit inside th
 | **Full LLM compaction** (summarize everything) | ❌ the summary is rewritten on every compaction → prefix changes | ⚠️ lossy paraphrase, can hallucinate | flat | expensive, non-deterministic, and it destroys the cache it was meant to save |
 | **Two-tier index library** (this library) | ✅ Tier-1 summaries are append-only; Tier-2 libraries change only on a collision pack | ✅ raw turns stay in the cold ledger and are pageable | low (library names + compact tags) | retrieval discipline is required — hence the strict grounding rule |
 
-<!--
-  DIAGRAM SLOT 0 — KV-cache prefix comparison.
-  Intended file: docs/kv-cache-comparison.svg
-  Suggested content: prefix reuse across turn k and turn k+1 for sliding window,
-  full LLM compaction, and the two-tier index library.
-  When the file is ready, replace the placeholder line below with:
-  ![KV cache prefix comparison](docs/kv-cache-comparison.svg)
--->
-
-> **Diagram slot — KV-cache prefix comparison** · placeholder for `docs/kv-cache-comparison.svg`
+![KV cache prefix comparison](docs/kv-cache-comparison.svg)
 
 ---
 
@@ -239,30 +230,9 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 
 ## How it works
 
-<!--
-  DIAGRAM SLOT 1 — context structure diagram.
-  Intended file: docs/context-structure.svg
-  Suggested content: one request's model-visible stack (system + tools; byte-locked
-  checkpoint with library index, Tier-1 summaries, static note; verbatim hot window)
-  plus the lossless cold ledger on disk and ephemeral read-back arrows.
-  When the file is ready, replace the placeholder line below with:
-  ![Context structure](docs/context-structure.svg)
--->
+![Context structure](docs/context-structure.svg)
 
-> **Diagram slot 1 — Context structure** · placeholder for `docs/context-structure.svg`
-
-<!--
-  DIAGRAM SLOT 2 — lifecycle flow diagram.
-  Intended file: docs/flow.svg
-  Suggested content: step loop (pre-step fold + flush → model → tools + output guard →
-  turn end), window rotation at turn 2n (append-only pre-compaction), and the overflow collision
-  path (adopt → earlier turns packed into one library, interrupted turn's summary kept
-  resident → replace prefix → retry).
-  When the file is ready, replace the placeholder line below with:
-  ![Lifecycle flow](docs/flow.svg)
--->
-
-> **Diagram slot 2 — Lifecycle flow** · placeholder for `docs/flow.svg`
+![Lifecycle flow](docs/flow.svg)
 
 ### The two tiers (never inverted)
 
