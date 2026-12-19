@@ -91,8 +91,8 @@ regime changes.
 - **Light chat is one request per turn** — 100 turns = 100 requests — because it has no
   tool-call loop. **Chat, regular development and extreme keep 100 turns × 100 steps** =
   10,000 requests, one request per step.
-- **scheduled pre-compaction mode (`mode: freeze`), `hotWindowTurns: 5`** (window capacity
-  `2n = 10` turns; first pre-compaction batch at the end of turn 10), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
+- **scheduled pre-compaction mode (`mode: freeze`), `hotWindowTurns: 4`** (window capacity
+  `2n = 8` turns; first pre-compaction batch at the end of turn 8), **`indexMaxChars: 200`**, tool-output guard **2 KiB** (placeholder
   ≈ 1.6 KiB ≈ 0.4k tokens).
 - Per-turn content is counted as visible context tokens; assistant output stays in
   context. Archived-output read-backs (`open_library` / `get_turn_raw` /
@@ -123,17 +123,17 @@ Workloads (visible tokens per turn):
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **1 compaction** (turn 100) |
+| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 8, 12, … — **23 batches**; **0 overflows** | summarize the whole history at 1M — **1 compaction** (turn 100) |
 | what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
-| peak / average prompt | **112k / 84k** | 992k / 496k |
-| cumulative input | **8.36M** | 50.61M |
-| uncached prefill | **1.91M** | 2.00M |
-| KV hit rate | 77.1% | **96.1%** |
+| peak / average prompt | **95k / 71k** | 992k / 496k |
+| cumulative input | **7.10M** | 50.61M |
+| uncached prefill | **1.93M** | 2.00M |
+| KV hit rate | 72.8% | **96.1%** |
 | model output | 0.40M | 0.41M (includes 5k summary) |
-| input + output | **8.76M** | 51.01M |
-| cost-equivalent (cache at 0.1×) | **2.56M** | 6.86M |
+| input + output | **7.50M** | 51.01M |
+| cost-equivalent (cache at 0.1×) | **2.45M** | 6.86M |
 | detail retention | lossless cold ledger, pageable per turn | details outside the summary are lost |
-| delta | input **−83.5%**, equivalent **−62.7%**, uncached −4.3%, hit −18.9 pp | — |
+| delta | input **−86.0%**, equivalent **−64.3%**, uncached −3.2%, hit −23.3 pp | — |
 
 No-compaction full context: overflows at turn 100 (99 requests done; 49.6M cumulative input).
 
@@ -141,17 +141,17 @@ No-compaction full context: overflows at turn 100 (99 requests done; 49.6M cumul
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 10, 15, … — **18 batches**; **0 overflows** | summarize the whole history at 1M — **4 compactions** |
+| operating path / count | **scheduled pre-compaction**: batches pre-compact the oldest n turns at the end of turn 8, 12, … — **23 batches**; **0 overflows** | summarize the whole history at 1M — **4 compactions** |
 | what compression does | oldest n turns → immutable Tier-1 summaries appended to the checkpoint; zero LLM; earlier prefix bytes unchanged | whole history → 5k LLM summary; lossy; prefix rewritten, cache invalidated |
-| peak / average prompt | 430k / 315k | 1.00M / 501k |
-| cumulative input | **3.15B** | 5.02B |
-| uncached prefill | **7.6M** | 8.0M |
-| KV hit rate | **99.76%** | 99.84% |
+| peak / average prompt | 353k / 260k | 1.00M / 501k |
+| cumulative input | **2.60B** | 5.02B |
+| uncached prefill | **7.7M** | 8.0M |
+| KV hit rate | **99.70%** | 99.84% |
 | model output | 2M | 2.02M (includes 20k summaries) |
-| input + output | **3.15B** | 5.02B |
-| cost-equivalent (cache at 0.1×) | **322M** | 509M |
+| input + output | **2.60B** | 5.02B |
+| cost-equivalent (cache at 0.1×) | **267M** | 509M |
 | detail retention | lossless cold ledger, pageable per turn | details outside the summary are lost |
-| delta | input **−37%**, equivalent **−37%**, hit rate flat | — |
+| delta | input **−48%**, equivalent **−48%**, hit rate flat | — |
 
 No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25B cumulative input).
 
@@ -159,7 +159,7 @@ No-compaction full context: overflows at turn 25, step 52 (2451 steps done; 1.25
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~2.05M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
+| operating path / count | **collision path**: eight turns need ~1.64M > 1M, scheduled pre-compaction is never reached; **22 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **30 compactions** |
 | what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 1.00M / 519k | 1.00M / 509k |
 | cumulative input | 5.19B | 5.12B |
@@ -177,7 +177,7 @@ No-compaction full context: overflows at turn 4, step 28 (327 steps done; 166.4M
 
 | dimension | this library | conventional LLM compaction |
 | --- | --- | --- |
-| operating path / count | **collision path**: ten turns need ~6.05M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
+| operating path / count | **collision path**: eight turns need ~4.84M > 1M; pre-compaction batches = 0; **70 overflows** (mid-turn overflow → adopt partial → earlier turns packed into one library, interrupted turn's summary kept resident, zero LLM → replace prefix → retry) | summarize the whole history at 1M — **81 compactions** |
 | what compression does | deterministic pack: earlier summaries merge into one Tier-2 library; earlier hot turns become Tier-1; the interrupted turn's Tier-1 summary stays resident; zero LLM; lossless cold ledger | whole history → 5k LLM summary; lossy; prefix rewritten |
 | peak / average prompt | 999k / 523k | 997k / 509k |
 | cumulative input | 5.23B | 5.17B |
@@ -194,37 +194,37 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 ### Reading both dimensions
 
 - **Vs conventional LLM compaction.** Light chat, at one request per turn, cuts cumulative
-  input by 83.5% (8.36M vs 50.61M) and cost-equivalent by 62.7% (2.56M vs 6.86M). Chat
-  cuts both by 37% (3.15B vs 5.02B; 322M vs 509M). In regular development and extreme the
+  input by 86.0% (7.10M vs 50.61M) and cost-equivalent by 64.3% (2.45M vs 6.86M). Chat
+  cuts both by 48% (2.60B vs 5.02B; 267M vs 509M). In regular development and extreme the
   mechanism runs on the collision path before scheduled pre-compaction can trigger; cumulative input is close
   to LLM compaction (5.19B vs 5.12B; 5.23B vs 5.17B), but uncached prefill is 22% / 30%
   lower, the hit rate is 0.3 / 1.0 points higher, and no LLM summary calls are made
   (saving 30M / 80M summary input tokens).
 - **Why light chat's hit rate is lower.** With one request per turn, a pre-compaction batch's
   rewrite near the front of the prompt is not amortized over 100 requests, so the hit rate
-  is 77.1% against 96.1%. In the per-step workloads the same rewrite is amortized and the
-  hit rate stays at 99.76% / 99.10% / 97.85%. Cumulative input and cost-equivalent are the
+  is 72.8% against 96.1%. In the per-step workloads the same rewrite is amortized and the
+  hit rate stays at 99.70% / 99.10% / 97.85%. Cumulative input and cost-equivalent are the
   numbers that decide the bill.
 - **Across scenarios (same mechanism).** Scheduled pre-compaction needs `2n` turns to fit inside the window:
-  with `n = 5` that means a net growth of ≲ 98k tokens per turn (`2n × turn ≤ C − D`). Light
+  with `n = 4` that means a net growth of ≲ 122.5k tokens per turn (`2n × turn ≤ C − D`). Light
   chat (10k) and chat (40k) qualify; regular development (~205k) and extreme (~605k) do not,
-  so they run 22 / 70 zero-LLM collisions instead of 18 / 0 pre-compaction batches. The overflow
+  so they run 22 / 70 zero-LLM collisions instead of 23 / 0 pre-compaction batches. The overflow
   regimes sit at similar cumulative input because the "fill to ~1M, then reset" sawtooth
-  averages ≈ `C/2`; what changes across scenarios is uncached prefill (7.6M → 46.9M →
-  112.6M), hit rate (99.76% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output
-  (2M → 10M → 30M), and cost-equivalent (322M → 561M → 624M vs 509M → 566M → 661M for LLM
+  averages ≈ `C/2`; what changes across scenarios is uncached prefill (7.7M → 46.9M →
+  112.6M), hit rate (99.70% → 99.10% → 97.85%), collisions (0 → 22 → 70), model output
+  (2M → 10M → 30M), and cost-equivalent (267M → 561M → 624M vs 509M → 566M → 661M for LLM
   compaction).
 - **Tuning `n`:** with `hotWindowTurns: 1` (capacity 2 turns), regular development also
   stays on the scheduled pre-compaction path in this model (0 overflows, 4.01B cumulative input, ~446M
   cost-equivalent).
 - **Longer horizon (1,000 turns, light chat).** Still zero overflows: 139.9M cumulative
-  input and 32.0M cost-equivalent, against 511.0M and 69.1M for conventional compaction.
+  input and 32.1M cost-equivalent, against 511.0M and 69.1M for conventional compaction.
 - **Sensitivity:** if the read-backs cluster at the end of a turn instead of being spread
   evenly, folding invalidates less of the previous turn (development hit 99.60%,
   equivalent 522M; extreme 98.83%, 563M). If the read-back tokens are counted inside the
-  tool/output figures instead of added on top, development becomes 5.11B / 99.43% / 538M
-  (11 overflows) and extreme 5.11B / 98.41% / 583M (50 overflows). Real provider tokenizers
-  and prompt-cache policies will move these numbers.
+  tool/output figures instead of added on top, development becomes 6.86B / 99.46% / 720M
+  (0 overflows, 23 batches) and extreme 5.11B / 98.41% / 583M (50 overflows). Real provider
+  tokenizers and prompt-cache policies will move these numbers.
 
 ---
 
