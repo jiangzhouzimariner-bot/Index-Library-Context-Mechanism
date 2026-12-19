@@ -231,7 +231,11 @@
   （缺失时走确定性兜底提取器；溢出时被恢复的未结束轮次，其兜底摘要末尾带
   `(turn was interrupted before it finished)` 标记）。摘要的**第一个 token
   由代码硬写**，不是模型写的：本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是
-  `[回读: Turn 3, Turn 12]`。一旦进入常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
+  `[回读: Turn 3, Turn 12]`。缺少模型摘要的轮次（被中断、取消或截断）在仍处于热窗口期间只把
+  确定性兜底当占位：在下轮第一步或撞线压库把它冻结之前，先由一次辅助调用
+  （`index-context-turn-backfill`）基于有界的原始轮次摘录补写摘要并替换待定兜底，代码硬写的
+  回读锚点与中断标记在 `indexMaxChars` 预算内保持完整（调用失败或无可用路由时保留兜底）。
+  一旦进入常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
 - **二级 Tier-2 —— 库（无上级目录）。** 一个带库索引的 Tier-1 区间编组：所有成员摘要原文无损保留，
   库的索引行在压库时由一次辅助模型调用基于成员摘要生成（失败时回退为按回读次数排序的确定性拼接）。
   库只能**同级合并**，上面没有目录。常驻前缀里显示的就是库行：`lib_1-8 · turns 1-8 · <库索引>`。
@@ -298,7 +302,8 @@
 2. **原文转索引。** 更早的热窗口轮次预备压缩为一级摘要，折叠进该库。被中断的开放轮次同样
    预备压缩，
    但它的 Tier-1 摘要**保留常驻**在 checkpoint 的 `<immutable_turn_summaries>` 中（其兜底摘要带
-   `(turn was interrupted before it finished)`），让重试后的请求能接着完成这一轮。没有开放轮次
+   `(turn was interrupted before it finished)`），让重试后的请求能接着完成这一轮。采纳的轮次与
+   热窗口轮次里缺失的摘要会在压库冻结前逐个由一次辅助调用补写（调用失败则保留兜底）。没有开放轮次
    （或会话空闲时执行 `/compact`）时，checkpoint 与以前一样只携带库区。
 3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 已归档轮次的节点，包括被中断轮次的
    原文节点）被替换为**一个**合并后的 checkpoint，携带库区以及（若存在）常驻的被中断轮次摘要。
@@ -422,6 +427,14 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 或重新加载插件；系统提示文本、热窗口、索引字符上限与库摘要模型都读取当前值。手工编辑 profile
 的 `cordis.patch.yml` 仍然有效。
 
+### 索引库视图
+
+在对话中打开 **索引库** 标签页。左侧是上下文组成圆环、占用率与实时统计；右侧是索引树 ——
+每个二级库带着 `索引全文` 与折进去的 `轮索引`，同级还有常驻 `轮索引` 与 `热窗口`。展开库或
+轮次，可在固定高度、可滚动的窗口里查看索引全文、按需加载的上下文与落盘工具输出。
+
+![索引库视图（示意数据）](docs/context-view.png)
+
 ---
 
 ## 模型可见的工具
@@ -460,11 +473,12 @@ $DSH_HOME/plugins/index-context/archive/        # 或 ~/.dsh/plugins/index-conte
 ├── .index/<archive_id>.json                    # 落盘工具输出的元数据
 └── <session-segment>/
     ├── <archive_id>.txt                        # 原始工具输出（逐字节保留）
-    └── index-session.json                      # 引擎状态快照（摘要、库、recall_count）
+    └── index-session.json                      # 引擎状态快照（摘要、待定/补写摘要、库、recall_count）
 ```
 
 快照以 50 ms 去抖写入，并在卸载时 flush；重新挂载时惰性恢复，因此重启既不会重复 ingest 同一轮，
-也不会丢回读计数。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）。内存中最多
+也不会丢回读计数。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）；待定摘要
+也会一并持久化，因此轮次冻结前的模型补写摘要在重载后仍保留。内存中最多
 保留 `maxSessions` 个会话状态，超出时淘汰最老的会话并先写盘；会话销毁（`session/disposed`）
 时也会写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
 `readSessionSnapshot` 会等待在途写入，插件卸载时会等待所有排队写入完成。
@@ -492,7 +506,8 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 | `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、极简工具 Schema |
 | `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验 |
 | `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、归档元数据安全 |
-| `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底 |
+| `tests/summarizer.test.ts` | `<turn_index>` 提取、截断、`[回读]` 锚点、兜底、补写摘要合成 |
+| `tests/turn-backfill.test.ts` | 缺失的一级摘要在下轮第一步与撞线压库前先补写；已冻结摘要不改写；失败保留兜底 |
 | `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；2 KiB 归档与 `read_archived_output` 分页；`get_turn_raw` 错误路径 |
 
 ## 设计说明

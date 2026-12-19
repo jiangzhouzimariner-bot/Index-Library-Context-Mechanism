@@ -653,3 +653,74 @@ describe('IndexContextEngine: anchor and interrupted marker survive the budget (
     expect(summary).toContain('(turn was interrupted before it finished)')
   })
 })
+
+describe('IndexContextEngine: pending summary backfill', () => {
+  it('lists pending fallback turns and replaces them with bounded model backfill', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 60 }, root)
+      engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: 'partial answer without a tag' }))
+      engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: '<turn_index>model summary two</turn_index>' }))
+      expect(engine.fallbackPendingTurns('s').map(turn => turn.turnId)).toEqual([1])
+      expect(engine.summaryOf('s', 1)?.source).toBe('fallback')
+
+      expect(engine.backfillPendingSummary('s', 1, '  Backfilled summary with anchor /api/orders and retry limit  '.repeat(5))).toBe(true)
+      const backfilled = engine.summaryOf('s', 1)
+      expect(backfilled?.source).toBe('model')
+      expect(backfilled?.text).toContain('Backfilled summary with anchor')
+      expect(Array.from(backfilled?.text ?? '').length).toBeLessThanOrEqual(60)
+      expect(engine.fallbackPendingTurns('s')).toEqual([])
+
+      // A second backfill for a model-authored or unknown turn is refused.
+      expect(engine.backfillPendingSummary('s', 1, 'other')).toBe(false)
+      expect(engine.backfillPendingSummary('s', 2, 'other')).toBe(false)
+      expect(engine.backfillPendingSummary('s', 99, 'other')).toBe(false)
+      expect(engine.backfillPendingSummary('missing-session', 1, 'other')).toBe(false)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('keeps the recall anchor and interrupted marker whole inside the backfill budget', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ hotWindowTurns: 10, indexMaxChars: 80 }, root)
+      engine.ingestTurn('s', makeRawTurn(3, {
+        finalAssistantText: 'partial work',
+        partial: true,
+        recalledTurnIds: [1, 2],
+      }))
+      expect(engine.summaryOf('s', 3)?.source).toBe('fallback')
+      expect(engine.backfillPendingSummary('s', 3, 'x'.repeat(200))).toBe(true)
+      const text = engine.summaryOf('s', 3)?.text ?? ''
+      expect(text.startsWith('[回读: Turn 1, Turn 2] ')).toBe(true)
+      expect(text.endsWith(' | (turn was interrupted before it finished)')).toBe(true)
+      expect(Array.from(text).length).toBeLessThanOrEqual(80)
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('refuses to rewrite a frozen summary and persists a pending backfill in snapshots', () => {
+    const root = makeTempDir()
+    try {
+      const engine = newEngine({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 80 }, root)
+      engine.ingestTurn('s', makeRawTurn(1, { finalAssistantText: 'no tag one' }))
+      engine.ingestTurn('s', makeRawTurn(2, { finalAssistantText: 'no tag two' }))
+      // Rolling n=1 froze turn 1 at turn 2 ingestion.
+      expect(engine.archivedTurns('s')).toEqual([1])
+      expect(engine.fallbackPendingTurns('s').map(turn => turn.turnId)).toEqual([2])
+      expect(engine.backfillPendingSummary('s', 1, 'late backfill')).toBe(false)
+      expect(engine.summaryOf('s', 1)?.source).toBe('fallback')
+
+      expect(engine.backfillPendingSummary('s', 2, 'model backfill for two')).toBe(true)
+      const restored = newEngine({ mode: 'rolling', hotWindowTurns: 1, indexMaxChars: 80 }, root)
+      expect(restored.restoreSession(JSON.parse(JSON.stringify(engine.snapshotSession('s'))))).toBe(true)
+      expect(restored.summaryOf('s', 2)?.text).toBe('model backfill for two')
+      expect(restored.summaryOf('s', 2)?.source).toBe('model')
+      expect(restored.fallbackPendingTurns('s')).toEqual([])
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+})

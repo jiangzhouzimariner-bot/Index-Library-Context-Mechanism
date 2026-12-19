@@ -25,6 +25,7 @@
 import { ToolOutputArchive } from './archive.js'
 import {
   extractKeywords,
+  generateBackfilledSummary,
   generateTurnSummary,
   hardTruncateChars,
   normalizeSummaryText,
@@ -85,6 +86,15 @@ export interface SerializedIndexSession {
   readonly libraries: readonly LibraryRecord[]
   readonly recall: readonly { readonly turnId: number; readonly count: number }[]
   readonly nextTurnId: number
+  /** Pending (not yet frozen) Tier-1 summaries, so a model-written backfill survives a reload. */
+  readonly pending?: readonly SerializedPendingSummary[]
+}
+
+/** Compact persisted form of a pending Tier-1 summary. */
+export interface SerializedPendingSummary {
+  readonly turnId: number
+  readonly text: string
+  readonly source: 'model' | 'fallback'
 }
 
 /** Compact persisted form of a frozen summary: `frozenTag` is re-derived on restore. */
@@ -311,7 +321,8 @@ export class IndexContextEngine {
     state.nextTurnId = Math.max(state.nextTurnId, turn.turnId + 1)
     // The summary is generated once, at ingest, from the model's <turn_index>
     // (or the deterministic fallback), so freezing it later never re-reads
-    // mutable state and never changes a byte.
+    // mutable state and never changes a byte. A pending fallback may be
+    // replaced by a model-written backfill before the turn freezes.
     const summary = generateTurnSummary(turn, this.options.indexMaxChars)
     state.pending.set(turn.turnId, { text: summary.text, source: summary.source })
   }
@@ -853,6 +864,48 @@ export class IndexContextEngine {
       .map(record => this.toPublic(state, record))
   }
 
+  /**
+   * Pending hot-window turns whose Tier-1 summary is still the deterministic
+   * fallback (the turn ended without a model-authored `<turn_index>`, or was
+   * recovered without `turn/end`).
+   * @param sessionId - owning session.
+   * @returns raw turn records in ascending turn order.
+   */
+  fallbackPendingTurns(sessionId: string): RawTurnRecord[] {
+    const state = this.sessions.get(sessionId)
+    if (state === undefined) return []
+    const result: RawTurnRecord[] = []
+    for (const [turnId, pending] of [...state.pending.entries()].sort(([a], [b]) => a - b)) {
+      if (pending.source !== 'fallback' || state.summaries.has(turnId)) continue
+      const turn = state.turns.get(turnId)
+      if (turn !== undefined) result.push(turn)
+    }
+    return result
+  }
+
+  /**
+   * Replace a pending fallback Tier-1 summary with a model-written backfill.
+   * Frozen summaries are immutable and reject the update, as do turns whose
+   * summary was already model-authored.
+   * @param sessionId - owning session.
+   * @param turnId - target turn still in the hot window.
+   * @param text - model-written summary text.
+   * @returns true when the pending summary was replaced.
+   */
+  backfillPendingSummary(sessionId: string, turnId: number, text: string): boolean {
+    const state = this.sessions.get(sessionId)
+    if (state === undefined) return false
+    if (state.summaries.has(turnId)) return false
+    const pending = state.pending.get(turnId)
+    const turn = state.turns.get(turnId)
+    if (pending === undefined || turn === undefined || pending.source !== 'fallback') return false
+    if (normalizeSummaryText(text).length === 0) return false
+    const next = generateBackfilledSummary(turn, text, this.options.indexMaxChars)
+    if (next.text.length === 0) return false
+    state.pending.set(turnId, { text: next.text, source: next.source })
+    return true
+  }
+
   /** Current hot-window turn ids, ascending. */
   hotTurns(sessionId: string): number[] {
     return [...(this.sessions.get(sessionId)?.hot ?? [])]
@@ -894,6 +947,11 @@ export class IndexContextEngine {
       summaries: [...state.summaries.values()].sort((a, b) => a.turnId - b.turnId).map(compactSummaryForSnapshot),
       libraries: state.libraries.map(library => ({ ...library })),
       recall: [...state.recall.entries()].map(([turnId, count]) => ({ turnId, count })),
+      pending: [...state.pending.entries()].sort(([a], [b]) => a - b).map(([turnId, summary]) => ({
+        turnId,
+        text: summary.text,
+        source: summary.source,
+      })),
       nextTurnId: state.nextTurnId,
     }
   }
@@ -914,6 +972,7 @@ export class IndexContextEngine {
       summaries?: unknown
       libraries?: unknown
       recall?: unknown
+      pending?: unknown
       nextTurnId?: unknown
     }
     if (raw.version !== 2 || typeof raw.sessionId !== 'string' || raw.sessionId.length === 0) return false
@@ -985,6 +1044,21 @@ export class IndexContextEngine {
         if (typeof entry?.turnId === 'number' && typeof entry?.count === 'number' && Number.isSafeInteger(entry.count) && entry.count > 0) {
           state.recall.set(entry.turnId, entry.count)
         }
+      }
+    }
+    // Persisted pending summaries (including model-written backfills) replace
+    // the regenerated fallback for hot turns that have not frozen yet.
+    if (Array.isArray(raw.pending)) {
+      for (const entry of raw.pending as Array<Partial<SerializedPendingSummary>>) {
+        if (typeof entry !== 'object' || entry === null) continue
+        if (!Number.isSafeInteger(entry.turnId) || (entry.turnId as number) <= 0) continue
+        const turnId = entry.turnId as number
+        if (typeof entry.text !== 'string') continue
+        if (state.summaries.has(turnId) || !state.turns.has(turnId)) continue
+        state.pending.set(turnId, {
+          text: truncateKeepingAnchor(entry.text, this.options.indexMaxChars),
+          source: entry.source === 'model' ? 'model' : 'fallback',
+        })
       }
     }
     const nextTurnId = raw.nextTurnId

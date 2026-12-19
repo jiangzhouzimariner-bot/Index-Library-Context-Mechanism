@@ -49,6 +49,7 @@ import type { LibraryRecord, RawTurnRecord, ResolvedIndexContextOptions } from '
 import { summarizeLibraryIndex } from './library-summary.js'
 import type { LibrarySummaryMember } from './library-summary.js'
 import { PACK_RECORD_TYPE } from './projection.js'
+import { summarizeTurnBackfill } from './turn-backfill.js'
 
 /**
  * Project dsh `SessionEvent`s onto the pure reducer's normalized facts.
@@ -346,6 +347,10 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const openTurn = findOpenTurnInSession(session)
     const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
     if (adopted.length > 0) this.markPending(sessionId, adopted)
+    // Backfill any missing Tier-1 summaries (interrupted/cut-off turns,
+    // including the adopted open turn) before the pack freezes them.
+    await this.backfillMissingSummaries(session, agent.options, signal)
+    signal.throwIfAborted()
     const keepResident = openTurn === null ? [] : [openTurn]
     // Ask the routed model for the Tier-2 library index first; a failed or
     // unavailable call falls back to the deterministic digest inside packLibrary.
@@ -382,6 +387,9 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           const openTurn = findOpenTurnInSession(session)
           const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
           if (adopted.length > 0) this.markPending(sessionId, adopted)
+          // Backfill any missing Tier-1 summaries before the pack freezes them.
+          await this.backfillMissingSummaries(session, agent.options, operationSignal)
+          operationSignal.throwIfAborted()
           const keepResident = openTurn === null ? [] : [openTurn]
           // Ask the routed model for the Tier-2 library index first; a failed or
           // unavailable call falls back to the deterministic digest inside packLibrary.
@@ -423,6 +431,55 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     } catch {
       // Diagnostics must never break compaction.
     }
+  }
+
+  /**
+   * Backfill missing Tier-1 summaries for hot-window turns whose summary is
+   * still the deterministic fallback (the turn ended or was adopted without a
+   * model-authored `<turn_index>`). Runs before the window rotation can freeze
+   * them and before a collision pack; frozen summaries are never rewritten.
+   * A failed or unavailable call leaves the deterministic fallback in place.
+   *
+   * @param session - owning session.
+   * @param route - agent-side provider/model fallback when the log has no route yet.
+   * @param signal - optional cancellation signal; aborts propagate.
+   * @returns the number of pending summaries replaced by model text.
+   */
+  async backfillMissingSummaries(
+    session: Session,
+    route: { readonly provider?: string | undefined; readonly model?: string | undefined } = {},
+    signal?: AbortSignal,
+  ): Promise<number> {
+    signal?.throwIfAborted()
+    const sessionId = String(session.id)
+    const turns = this.engine.fallbackPendingTurns(sessionId)
+    if (turns.length === 0) return 0
+    const header = session.requestHeader()?.config
+    const provider = firstNonEmpty(header?.provider, route.provider)
+    const model = firstNonEmpty(header?.model, route.model)
+    if (provider === undefined || model === undefined) return 0
+    let replaced = 0
+    for (const turn of turns) {
+      signal?.throwIfAborted()
+      try {
+        const text = await summarizeTurnBackfill(this.ctx, {
+          sessionId: session.id,
+          provider,
+          model,
+          turn,
+          maxChars: this.engine.indexMaxChars,
+          ...signal === undefined ? {} : { signal },
+        })
+        signal?.throwIfAborted()
+        if (text !== undefined && this.engine.backfillPendingSummary(sessionId, turn.turnId, text)) {
+          replaced += 1
+        }
+      } catch (error: unknown) {
+        if (signal?.aborted === true) throw error
+        this.warn(`index-context: turn summary backfill failed for turn ${turn.turnId}: ${String(error)}`)
+      }
+    }
+    return replaced
   }
 
   /**

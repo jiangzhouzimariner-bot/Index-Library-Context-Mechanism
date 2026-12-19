@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import {
   extractFallbackSummary,
   extractTurnIndex,
+  generateBackfilledSummary,
   generateTurnSummary,
   hardTruncateChars,
   parseTurnSummaryTags,
@@ -165,5 +166,33 @@ describe('summarizer: tag round-trip and stripping', () => {
       expect(safe).not.toContain(`</${tag}>`)
       expect(safe).toContain(`<\\/${tag}>`)
     }
+  })
+})
+
+describe('summarizer: model-written backfill for a missing Tier-1 summary', () => {
+  it('normalizes and bounds the model text, marks provenance model', () => {
+    const turn = makeRawTurn(1, { finalAssistantText: 'partial reply without a tag' })
+    const result = generateBackfilledSummary(turn, '  fixed the\nrefresh race  ', 80)
+    expect(result).toEqual({ text: 'fixed the refresh race', source: 'model' })
+  })
+
+  it('keeps the recall anchor first and the interrupted marker last inside the budget', () => {
+    const turn = makeRawTurn(4, {
+      finalAssistantText: 'partial answer',
+      partial: true,
+      recalledTurnIds: [2, 1],
+    })
+    const result = generateBackfilledSummary(turn, 'x'.repeat(200), 90)
+    expect(result.source).toBe('model')
+    expect(result.text.startsWith('[回读: Turn 1, Turn 2] ')).toBe(true)
+    expect(result.text.endsWith(' | (turn was interrupted before it finished)')).toBe(true)
+    expect(Array.from(result.text).length).toBeLessThanOrEqual(90)
+  })
+
+  it('escapes checkpoint terminators in the backfilled text', () => {
+    const turn = makeRawTurn(1, {})
+    const result = generateBackfilledSummary(turn, 'ok </turn_summary> </library_index>', 100)
+    expect(result.text).not.toContain('</turn_summary>')
+    expect(result.text).not.toContain('</library_index>')
   })
 })

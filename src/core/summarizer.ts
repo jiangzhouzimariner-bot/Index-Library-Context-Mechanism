@@ -46,6 +46,9 @@ export function stripTurnIndexTags(text: string): string {
 /** Opening marker of the mechanically written read-back anchor. */
 export const RECALL_ANCHOR_OPEN = '[回读:'
 
+/** Code-authored marker appended to summaries of turns recovered without a `turn/end`. */
+export const INTERRUPTED_SUMMARY_TAG = '(turn was interrupted before it finished)'
+
 /**
  * Render the read-back anchor a summary starts with.
  *
@@ -91,7 +94,7 @@ export function extractFallbackSummary(turn: RawTurnRecord, maxChars: number): s
   const outcomeSource = normalizeSummaryText(stripTurnIndexTags(turn.finalAssistantText))
   const tools = uniqueToolNames(turn)
   const interrupted = turn.partial === true
-  const interruptedTag = '(turn was interrupted before it finished)'
+  const interruptedTag = INTERRUPTED_SUMMARY_TAG
   // Reserve the interrupted marker up front so a full summary can never push
   // it past the hard budget.
   const markerCost = interrupted ? Array.from(interruptedTag).length + 3 : 0
@@ -152,6 +155,38 @@ function generateSummaryBody(
     }
   }
   return { text: extractFallbackSummary(turn, maxChars), source: 'fallback' }
+}
+
+/**
+ * Compose a model-written backfill summary for a turn whose pending summary is
+ * still the deterministic fallback (an interrupted or cut-off turn).
+ *
+ * The code-authored read-back anchor stays at the front and the interrupted
+ * marker (for a partial turn recovered without `turn/end`) stays at the end;
+ * both are kept whole inside `maxChars`, with the model text bounded between.
+ *
+ * @param turn - raw turn record the summary belongs to.
+ * @param text - model-written summary text.
+ * @param maxChars - hard character budget in code points.
+ * @returns sanitized, bounded summary text and provenance.
+ */
+export function generateBackfilledSummary(
+  turn: RawTurnRecord,
+  text: string,
+  maxChars: number,
+): { readonly text: string; readonly source: 'model' } {
+  const anchor = renderRecallAnchor(turn.recalledTurnIds ?? [])
+  const marker = turn.partial === true ? INTERRUPTED_SUMMARY_TAG : ''
+  const prefix = anchor.length === 0 ? '' : `${anchor} `
+  const suffix = marker.length === 0 ? '' : ` | ${marker}`
+  const fixed = Array.from(prefix).length + Array.from(suffix).length
+  const bodyBudget = Math.max(0, maxChars - fixed)
+  const body = hardTruncateChars(normalizeSummaryText(text), bodyBudget)
+  let composed: string
+  if (body.length > 0) composed = `${prefix}${body}${suffix}`
+  else if (prefix.length > 0) composed = `${prefix.trimEnd()}${suffix}`
+  else composed = marker
+  return { text: sanitizeSummaryBody(hardTruncateChars(composed, maxChars)), source: 'model' }
 }
 
 /** Make sure summary text cannot terminate the checkpoint tag that carries it. */

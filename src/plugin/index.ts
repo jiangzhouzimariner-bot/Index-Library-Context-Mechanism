@@ -490,12 +490,16 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   // transient reads and projects a freeze batch that the window rotation
   // already decided. Compaction runs on a provider overflow or `/compact`.
 
-  ctx.effect(() => ctx.on('agent/pre-step', async ({ agent, turn, signal }, next) => {
+  ctx.effect(() => ctx.on('agent/pre-step', async ({ agent, turn, step, signal }, next) => {
     if (signal.aborted) return next()
     const session = agent.session
     const sessionId = String(session.id)
     await ensureState(sessionId)
     try {
+      // 0) Backfill missing Tier-1 summaries (interrupted/cut-off turns) first,
+      // before the window rotation can freeze a pending fallback summary.
+      if (step === 1) await compactEngine.backfillMissingSummaries(session, agent.options, signal)
+      if (signal.aborted) return next()
       const price = (message: Parameters<IndexContextCompactionEngine['priceMessage']>[0]): number => compactEngine.priceMessage(message)
       // 1) Fold transient read-backs from earlier turns into compact placeholders.
       if (turn > 1) foldTransientReads(session, engine, turn, price, trackers.get(sessionId)?.callNames)
@@ -503,7 +507,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       compactEngine.flushPending(session, signal)
     } catch (error: unknown) {
       // Pre-step housekeeping is best-effort; log the failure and continue the step.
-      warn(`index-context: pre-step housekeeping failed for session ${sessionId}: ${String(error)}`)
+      if (!signal.aborted) warn(`index-context: pre-step housekeeping failed for session ${sessionId}: ${String(error)}`)
     }
     return next()
   }), 'index-context pre-step')

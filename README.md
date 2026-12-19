@@ -270,8 +270,14 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
   without a `turn/end` gets a fallback summary ending in
   `(turn was interrupted before it finished)`). The **first token** of a summary is written by code, not
   the model: when this turn read back older turns through `get_turn_raw`, the summary
-  starts with `[回读: Turn 3, Turn 12]`. Once it enters the resident prefix a Tier-1 summary is
-  never edited, reworded, reordered, or annotated with a changing score.
+  starts with `[回读: Turn 3, Turn 12]`. A missing model summary (an interrupted, aborted,
+  or cut-off turn) is only provisional while the turn is still in the hot window: before
+  the next turn's first step or a collision pack can freeze it, one auxiliary call
+  (`index-context-turn-backfill`) writes the missing summary from a bounded raw excerpt
+  and replaces the pending fallback, keeping the code-authored anchor and interrupted
+  marker whole inside `indexMaxChars` (a failed or unavailable call keeps the fallback).
+  Once it enters the resident prefix a Tier-1 summary is never edited, reworded,
+  reordered, or annotated with a changing score.
 - **Tier-2 — library (no parent).** A named grouping of a contiguous Tier-1 range: every member
   summary is kept verbatim, and the library index line is written at pack time by one
   auxiliary model call over those member summaries (fallback: a deterministic concatenation
@@ -355,7 +361,9 @@ There is **no percentage-based proactive pressure compaction**. Only a provider
    summaries and folded into that library. The interrupted open turn is pre-compacted too, but its Tier-1
    summary stays **resident** in the checkpoint's `<immutable_turn_summaries>` (its fallback
    summary carries `(turn was interrupted before it finished)`), so the retried request can
-   continue that turn. If there is no open turn (or `/compact` runs on an idle session), the
+   continue that turn. Missing summaries among the adopted and hot turns are backfilled by
+   one auxiliary call each before the pack freezes them (fallback stays if that call fails).
+   If there is no open turn (or `/compact` runs on an idle session), the
    checkpoint is library-only, as before.
 3. **Replacement.** Every earlier checkpoint node plus the archived turn nodes (the whole
    archived surface prefix, including the interrupted turn's raw nodes) are replaced by
@@ -493,6 +501,16 @@ without restarting the session or reloading the plugin; the system prompt, hot w
 character limit and library-summary model all read the current values. Editing the profile's
 `cordis.patch.yml` by hand still works.
 
+### The 索引库 view
+
+In a conversation, open the **索引库** tab. Left: the context-composition ring, occupancy,
+and live stats. Right: the index tree — each Tier-2 library with its `索引全文` and folded
+`轮索引`, plus the resident `轮索引` and `热窗口` at the same level. Expand a library or a
+turn to read its index full text, the loaded turn context, and archived tool outputs in
+fixed-height scrollable panes.
+
+![Index-library view (illustrative data)](docs/context-view.png)
+
 ---
 
 ## Model-facing tools
@@ -538,12 +556,14 @@ $DSH_HOME/plugins/index-context/archive/        # or ~/.dsh/plugins/index-contex
 ├── .index/<archive_id>.json                    # metadata for archived tool outputs
 └── <session-segment>/
     ├── <archive_id>.txt                        # verbatim archived tool output
-    └── index-session.json                      # engine state snapshot (summaries, libraries, recall_count)
+    └── index-session.json                      # engine state snapshot (summaries, pending/backfilled summaries, libraries, recall_count)
 ```
 
 The snapshot is written with a 50 ms debounce and flushed on unload; on re-mount the
 engine restores it lazily, so a restart never re-ingests a turn or loses a recall count.
-Snapshots are compact JSON (no redundant `transcript` or re-derivable `frozenTag`). At most
+Snapshots are compact JSON (no redundant `transcript` or re-derivable `frozenTag`); pending
+summaries are persisted too, so a model-written backfill survives a reload before the turn
+freezes. At most
 `maxSessions` session states stay in memory; the oldest is evicted to disk first, and a
 disposed session (`session/disposed`) is flushed and dropped from memory as well. Writes for
 the same session file are serialized and use a unique temp name; `readSessionSnapshot` waits
@@ -572,7 +592,8 @@ smoke import of the built entry on Node 22 and 24.
 | `tests/lifecycle.test.ts` | Cordis mount/unload/hot-update, no residue, snapshot persistence (session disposal, serialized writes), minimal tool schema |
 | `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, options validation |
 | `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
-| `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback |
+| `tests/summarizer.test.ts` | `<turn_index>` extraction, truncation, `[回读]` anchor, fallback, backfill composition |
+| `tests/turn-backfill.test.ts` | missing Tier-1 summaries backfilled at the next turn's first step and before collision packs; frozen summaries untouched; failures keep the fallback |
 | `tests/tools-and-index.test.ts` | `<turn_index>` parsing and projection hiding; 2 KiB archive with `read_archived_output` paging; `get_turn_raw` error paths |
 
 ## Design notes
