@@ -80,14 +80,17 @@ export interface LibrarySummaryMember {
 
 /** Optional host hooks the runtime can call when mounted. */
 export interface IndexContextHost {
-  /** Receive the system prompt section text (grounding rule + `<turn_index>` contract). */
+  /** Receive the system prompt section text (grounding rule plus, without a `summarizeTurn` hook, the `<turn_index>` contract). */
   setSystemPrompt?(text: string): void
   /** Receive the adapter's host-neutral tool definitions to register with the host. */
   registerTools?(tools: readonly AdapterToolSpec[]): void
   /**
-   * Optional one-shot model call that replaces the deterministic fallback for a
-   * missing Tier-1 summary (interrupted/cut-off turn) before it freezes.
-   * Returning undefined keeps the fallback.
+   * Optional one-shot model call that writes the Tier-1 summary for a pending
+   * turn. When supplied, the runtime omits the `<turn_index>` sync contract
+   * from the system prompt and asks this hook for every pending turn summary
+   * (not only turns that omitted a tag). The host should give its summary
+   * model the full model input for that turn; returning undefined keeps the
+   * deterministic fallback.
    */
   summarizeTurn?(input: {
     readonly sessionId: string

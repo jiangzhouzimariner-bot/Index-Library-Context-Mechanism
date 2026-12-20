@@ -226,7 +226,7 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 - **Smaller `n`:** with `hotWindowTurns: 1`, regular development also stays on scheduled pre-compaction (0 overflows, 98 batches), with 4.01B cumulative input and 446M cost-equivalent.
 - **Longer horizon (1,000 turns, light chat):** this library: 0 overflows, 248 batches, 139.9M cumulative input, 32.1M cost-equivalent. Conventional: 10 compactions, 511.0M cumulative input, 69.1M cost-equivalent. This library uses 371.1M less cumulative input and 37.0M less cost-equivalent.
 - **Sensitivity:** if read-backs cluster at the end of a turn, development has 99.60% hit rate and 522M cost-equivalent; extreme has 98.83% and 563M. If read-back tokens are already inside the tool/output figures instead of added on top, development becomes 6.86B / 99.46% / 720M (0 overflows, 23 batches) and extreme 5.11B / 98.41% / 583M (50 overflows). Real provider tokenizers and prompt-cache policies will move these numbers.
-- **Auxiliary model calls.** The tables model the generic default: no auxiliary model call is made for the library index or missing-summary backfill. Optional host hooks (`summarizeTurn`, `summarizeLibrary`) may add model calls; those are not included in these figures.
+- **Auxiliary model calls.** The tables model the generic default: no auxiliary model call is made for Tier-1 summaries or the Tier-2 library index. Optional host hooks (`summarizeTurn`, `summarizeLibrary`) may add model calls; those are not included in these figures.
 
 ---
 
@@ -238,17 +238,17 @@ No-compaction full context: overflows at turn 2, step 24 (123 steps done; 62.5M 
 
 ### The two tiers (never inverted)
 
-**Note:** the dedicated per-turn summary-model mechanism is not implemented yet, so the main
-model itself summarizes each turn's index through the `<turn_index>` block.
-
 - **Tier-1 — immutable single-turn summary.** Written once per turn from the model's
-  `<turn_index>` block (fallback: a deterministic extractor; an unfinished turn recovered
-  without a `turn/end` gets a fallback summary ending in
-  `(turn was interrupted before it finished)`). The **first token** of a summary is written by code, not
-  the model: when this turn read back older turns through `get_turn_raw`, the summary
-  starts with `[回读: Turn 3, Turn 12]`. When a host supplies the optional adapter hook
-  `summarizeTurn`, a missing fallback summary can be replaced by model backfill before it
-  freezes; the deterministic fallback remains without a hook or when the call fails. The
+  `<turn_index>` block by default (fallback: a deterministic extractor; an unfinished turn
+  recovered without a `turn/end` gets a fallback summary ending in
+  `(turn was interrupted before it finished)`). When a host supplies the optional adapter
+  hook `summarizeTurn`, the runtime omits the `<turn_index>` contract and asks that hook to
+  write every pending Tier-1 summary instead; the host should give its summary model the
+  complete model input for that turn (system prompt, tool definitions, earlier summaries,
+  hot-window turns, tool outputs, and recall results), and returning undefined keeps the
+  deterministic fallback. The **first token** of a summary is written by code, not the
+  model: when this turn read back older turns through `get_turn_raw`, the summary
+  starts with `[回读: Turn 3, Turn 12]`. The
   code-authored anchor and interrupted marker are kept whole whenever the character budget
   can fit them (at very small `indexMaxChars` budgets the marker is omitted rather than
   sliced). Once it enters the resident prefix a Tier-1 summary is never edited, reworded,
@@ -401,22 +401,22 @@ touching a host surface. Session methods are async and restore a persisted snaps
 automatically before touching engine state (`ensureState` is public for hosts that want to
 warm a session up front). Optional host hooks in `IndexContextHost` supply
 `setSystemPrompt`, `registerTools`, and the two one-shot model callbacks `summarizeTurn`
-(missing Tier-1 backfill) and `summarizeLibrary` (host-supplied Tier-2 library index);
-`mount()` calls the first two once.
+(Tier-1 summary model; when present the main-model contract is omitted) and
+`summarizeLibrary` (host-supplied Tier-2 library index); `mount()` calls the first two once.
 
 | method | purpose |
 | --- | --- |
 | `ensureState(sessionId)` | restore the session snapshot from disk if it is not in memory yet (awaited automatically by all session entry points) |
 | `ingestEvent(sessionId, event)` | feed normalized `turn/start`, `user/message`, `tool/call`, `tool/result`, `assistant/message`, `turn/end`; `turn/end` ingests the raw turn (replacing a partial record when an interrupted turn completes) and applies window rotation |
 | `guardToolOutput(sessionId, { toolName, callId, text })` | archive an oversized tool output to disk and return the compact placeholder |
-| `beforeStep(sessionId, { turn, readResults?, signal? })` | backfill missing summaries via the optional `summarizeTurn` hook, fold earlier transient read results, and project any pending pre-compaction batch |
+| `beforeStep(sessionId, { turn, readResults?, signal? })` | ask the optional `summarizeTurn` hook to write pending Tier-1 summaries, fold earlier transient read results, and project any pending pre-compaction batch |
 | `backfillMissingSummaries(sessionId, signal?)` | ask the optional `summarizeTurn` hook to replace pending fallback Tier-1 summaries |
 | `pack(sessionId, { logEvents?, includeOpenTurn?, reason, signal? })` | collision pack primitive used by `handleOverflow` and `compactNow` |
-| `handleOverflow(sessionId, logEvents?, { signal? })` | adopt missed/interrupted turns, backfill, pack earlier turns into one library, keep the interrupted turn's summary resident, return `{ compacted, retry, checkpoint, weights? }` |
+| `handleOverflow(sessionId, logEvents?, { signal? })` | adopt missed/interrupted turns, write pending summaries, pack earlier turns into one library, keep the interrupted turn's summary resident, return `{ compacted, retry, checkpoint, weights? }` |
 | `compactNow(sessionId, logEvents?, { signal? })` | explicit manual pack (e.g. `/compact`) |
 | `flushPending(sessionId)` | the append-only checkpoint for the pending pre-compaction batch |
 | `tools()` | the three host-neutral retrieval tool definitions (JSON Schema parameters + `execute`); archive reads are scoped to the calling session |
-| `systemPromptText()` / `mount()` | grounding rule + `<turn_index>` contract; hand prompt/tools to host hooks once |
+| `systemPromptText()` / `mount()` | grounding rule + `<turn_index>` contract when no `summarizeTurn` hook is mounted; hand prompt/tools to host hooks once |
 | `flushSession` / `flushAll` / `disposeSession` / `unload()` | snapshot persistence, eviction, and memory cleanup |
 
 A host applies the two instruction kinds to its model-visible surface:
@@ -468,7 +468,8 @@ stripped to a minimal placeholder — while the original stays in the append-onl
 
 ### System prompt
 
-Two sections are injected (`strictGrounding` controls the first):
+Two sections may be injected (`strictGrounding` controls the first; the second is injected
+only when the host supplies no `summarizeTurn` summary-model hook):
 
 1. **Strict Grounding Rule** — do not guess forgotten code, paths, flags, parameters,
    errors or outputs; expand the resident library or read the raw turn instead; say "not
@@ -477,7 +478,8 @@ Two sections are injected (`strictGrounding` controls the first):
    `<turn_index>…</turn_index>` block (≤ `indexMaxChars` characters) with the topic, the
    key changes/conclusions, and hard anchors (file paths, core function/class names,
    error codes, final conclusion). This block becomes the Tier-1 summary once the turn
-   leaves the hot window.
+   leaves the hot window. With a host `summarizeTurn` hook, the hook writes Tier-1
+   summaries instead and this contract is omitted.
 
 ---
 
@@ -492,9 +494,9 @@ $INDEX_CONTEXT_HOME/archive/                    # or ~/.index-context/archive/
 ```
 
 The snapshot is written with a 50 ms debounce, flushed immediately after collision packs
-and backfills, and flushed on unload; on first use the engine restores it lazily (waiting
+and model-written pending summaries, and flushed on unload; on first use the engine restores it lazily (waiting
 for any in-flight write), so a restart never re-ingests a turn or loses a recall count,
-model-backfilled pending summary, or library provenance. Snapshots are compact JSON (no
+model-written pending summary, or library provenance. Snapshots are compact JSON (no
 redundant `transcript` or re-derivable `frozenTag`). At most `maxSessions` session states
 stay in memory; the oldest is evicted to disk first, and a disposed session
 (`disposeSession`) is flushed and dropped from memory as well. Writes for the same session
@@ -519,12 +521,12 @@ smoke import of the built entries on Node 22 and 24.
 
 | file | invariant |
 | --- | --- |
-| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, live options, backfill/library provenance and malformed-snapshot hardening |
+| `tests/engine.test.ts` | ledger immutability, `2n` pre-compaction rhythm, rolling, libraries, recall counters, snapshots, live options, pending-summary/library provenance and malformed-snapshot hardening |
 | `tests/views.test.ts` | checkpoint order (library before summaries), no dynamic field, marker escaping, archive metadata safety |
-| `tests/summarizer.test.ts` | `<turn_index>` extraction, sanitization before truncation, bounded `[回读]` anchors, interrupted marker, fallback/backfill composition |
-| `tests/prompt.test.ts` | grounding rule includes the legacy archive reader by default; the open capability option omits it for hosts with native output handling |
+| `tests/summarizer.test.ts` | `<turn_index>` extraction, sanitization before truncation, bounded `[回读]` anchors, interrupted marker, fallback/model summary composition |
+| `tests/prompt.test.ts` | grounding rule includes the legacy archive reader by default; capability options omit it for hosts with native output handling and omit the main-model contract when a summary model owns Tier-1 |
 | `tests/adapter.test.ts` | host-neutral runtime: turn ingestion, pre-compaction batch checkpoints, overflow/manual packs, tool-output guard, transient read folding, tool execution, snapshot persistence |
-| `tests/adapter-lifecycle.test.ts` | lazy restore across ingest/tools/beforeStep/pack, persistence after packs/reads/eviction, completed partial turns, host backfill/library hooks, cross-session archive denial, event ownership, dispose race, pending batches |
+| `tests/adapter-lifecycle.test.ts` | lazy restore across ingest/tools/beforeStep/pack, persistence after packs/reads/eviction, completed partial turns, host summary-model/library hooks, prompt contract switching, cross-session archive denial, event ownership, dispose race, pending batches |
 
 ## Design notes
 
@@ -534,8 +536,9 @@ smoke import of the built entries on Node 22 and 24.
   `IndexContextRuntime` state machine, and `SurfaceInstruction`s. A host adapter only maps
   its events in and applies the returned instructions to its surface.
 - Optional host hooks (`summarizeTurn`, `summarizeLibrary`) let a host use its own model for
-  missing Tier-1 summary backfill and the Tier-2 library index; without them the generic
-  runtime stays zero-LLM and deterministic. They are host capabilities, not harness-specific behavior.
+  Tier-1 turn summaries and the Tier-2 library index; without them the generic runtime stays
+  zero-LLM, asks the main model for `<turn_index>`, and uses deterministic fallbacks. They
+  are host capabilities, not harness-specific behavior.
 
 ## License
 

@@ -129,6 +129,51 @@ describe('IndexContextRuntime: hydration and persistence', () => {
 })
 
 describe('IndexContextRuntime: host hooks and repeated packs', () => {
+  it('omits the main-model turn-index contract when a summarizeTurn hook is mounted', async () => {
+    const root = makeTempDir()
+    try {
+      let prompt = ''
+      const rt = newRuntime(root, { hotWindowTurns: 10, strictGrounding: true }, {
+        setSystemPrompt: text => { prompt = text },
+        summarizeTurn: async () => undefined,
+      })
+      rt.mount()
+      expect(prompt).toContain('Strict Grounding Rule')
+      expect(prompt).not.toContain('Turn Index Contract')
+      expect(prompt).not.toContain('<turn_index>')
+      await rt.unload()
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
+  it('asks the summarizeTurn hook to write every pending Tier-1 summary when the contract is off', async () => {
+    const root = makeTempDir()
+    try {
+      const calls: number[] = []
+      const rt = newRuntime(root, { mode: 'freeze', hotWindowTurns: 10, indexMaxChars: 160 }, {
+        summarizeTurn: async ({ turn }) => {
+          calls.push(turn.turnId)
+          return `model summary ${turn.turnId}`
+        },
+      })
+      expect(rt.systemPromptText()).not.toContain('<turn_index>')
+      await runTurn(rt, 's', 1, { reply: 'reply one without a tag' })
+      expect(rt.engine.summaryOf('s', 1)?.source).toBe('fallback')
+      await rt.beforeStep('s', { turn: 2 })
+      expect(calls).toEqual([1])
+      expect(rt.engine.summaryOf('s', 1)).toMatchObject({ text: 'model summary 1', source: 'model' })
+
+      await runTurn(rt, 's', 2, { reply: 'reply two without a tag' })
+      await rt.beforeStep('s', { turn: 3 })
+      expect(calls).toEqual([1, 2])
+      expect(rt.engine.summaryOf('s', 2)).toMatchObject({ text: 'model summary 2', source: 'model' })
+      expect(rt.engine.fallbackPendingTurns('s')).toEqual([])
+    } finally {
+      cleanupTempDir(root)
+    }
+  })
+
   it('backfills a missing Tier-1 summary at beforeStep with the host callback', async () => {
     const root = makeTempDir()
     try {

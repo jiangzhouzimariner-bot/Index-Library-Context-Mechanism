@@ -24,4 +24,13 @@ describe('core prompt: optional archive reader', () => {
     expect(prompt).toContain('Turn Index Contract')
     expect(renderIndexContextPrompt(200, false, { archiveReader: false })).not.toContain('Strict Grounding Rule')
   })
+
+  it('omits the main-model turn-index contract when a summary model owns Tier-1 summaries', () => {
+    const prompt = renderIndexContextPrompt(200, true, { archiveReader: false, turnIndexContract: false })
+    expect(prompt).toContain('Strict Grounding Rule')
+    expect(prompt).not.toContain('Turn Index Contract')
+    expect(prompt).not.toContain('<turn_index>')
+    expect(prompt).not.toContain('read_archived_output')
+    expect(renderIndexContextPrompt(200, false, { archiveReader: false, turnIndexContract: false })).toBe('')
+  })
 })

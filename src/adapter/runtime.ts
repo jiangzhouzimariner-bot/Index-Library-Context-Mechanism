@@ -418,7 +418,7 @@ export class IndexContextRuntime {
     return { kind: 'checkpoint', reason: 'freeze', text, turnIds, replaceAllArchived: false }
   }
 
-  /** Ask an optional host callback to backfill missing Tier-1 summaries. */
+  /** Ask an optional host callback to write pending Tier-1 summaries. */
   async backfillMissingSummaries(sessionId: string, signal?: AbortSignal): Promise<number> {
     const hook = this.host?.summarizeTurn
     if (hook === undefined) return 0
@@ -439,7 +439,7 @@ export class IndexContextRuntime {
         if (text !== undefined && this.engine.backfillPendingSummary(sessionId, turn.turnId, text)) replaced += 1
       } catch (error: unknown) {
         if (aborted(signal)) throw error
-        this.warn(`index-context: turn summary backfill failed for turn ${turn.turnId}: ${String(error)}`)
+        this.warn(`index-context: turn summary failed for turn ${turn.turnId}: ${String(error)}`)
       }
     }
     if (replaced > 0) this.persistSnapshot(sessionId)
@@ -598,7 +598,8 @@ export class IndexContextRuntime {
   // ─────────────────────── Step lifecycle ───────────────────────
 
   /**
-   * Called before each model step. Produces (in order) the fold instructions
+   * Called before each model step. Writes any pending Tier-1 summaries through
+   * the optional summary hook, then produces (in order) the fold instructions
    * for earlier transient read results and the checkpoint instruction for a
    * pending freeze batch. Nothing proactive happens here: a collision pack only
    * runs on an explicit overflow or manual call.
@@ -702,9 +703,15 @@ export class IndexContextRuntime {
 
   // ─────────────────────── Prompt & tools ───────────────────────
 
-  /** System prompt section text (grounding rule + `<turn_index>` contract). */
+  /**
+   * System prompt section text. The strict grounding rule is always included
+   * when enabled; the `<turn_index>` contract is included only when the host
+   * supplies no `summarizeTurn` hook, because that hook owns Tier-1 summaries.
+   */
   systemPromptText(): string {
-    return renderIndexContextPrompt(this.config.indexMaxChars, this.config.strictGrounding)
+    return renderIndexContextPrompt(this.config.indexMaxChars, this.config.strictGrounding, {
+      turnIndexContract: this.host?.summarizeTurn === undefined,
+    })
   }
 
   /** The three host-neutral model-facing retrieval tools bound to this runtime. */

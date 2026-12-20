@@ -40,6 +40,12 @@ export interface GroundingRuleOptions {
    * mentions a tool that is not registered.
    */
   readonly archiveReader?: boolean
+  /**
+   * Whether the main model must emit the `<turn_index>` turn-index contract.
+   * Defaults to `true`. Hosts with a dedicated summary-model hook pass `false`
+   * so the summary is written by that model instead of the main reply.
+   */
+  readonly turnIndexContract?: boolean
 }
 
 /**
@@ -76,6 +82,9 @@ export function renderIndexContextPrompt(
   strictGrounding = true,
   options: GroundingRuleOptions = {},
 ): string {
-  const contract = renderTurnIndexContract(indexMaxChars)
-  return strictGrounding ? [renderGroundingRule(options), '', contract].join('\n') : contract
+  const includeContract = options.turnIndexContract !== false
+  const contract = includeContract ? renderTurnIndexContract(indexMaxChars) : ''
+  if (!strictGrounding) return contract
+  const grounding = renderGroundingRule(options)
+  return contract.length === 0 ? grounding : [grounding, '', contract].join('\n')
 }
