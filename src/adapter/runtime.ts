@@ -19,7 +19,7 @@
  * `handleOverflow` on a context-window overflow, and apply the returned
  * {@link SurfaceInstruction}s to its model-visible surface.
  *
- * @module index-library-context/adapter/runtime
+ * @module index-library-context-mechanism/adapter/runtime
  */
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -64,11 +64,11 @@ export const DEFAULT_ARCHIVE_LINES = 80
 
 export { PROMPT_SECTION_NAME }
 
-/** Default data directory: `$INDEX_CONTEXT_HOME` or `~/.index-context`. */
+/** Default data directory: `$INDEX_LIBRARY_CONTEXT_MECHANISM_HOME` or `~/.index-library-context-mechanism`. */
 export function defaultDataDir(): string {
-  const fromEnv = process.env.INDEX_CONTEXT_HOME
+  const fromEnv = process.env.INDEX_LIBRARY_CONTEXT_MECHANISM_HOME
   if (fromEnv !== undefined && fromEnv.length > 0) return fromEnv
-  return join(homedir(), '.index-context')
+  return join(homedir(), '.index-library-context-mechanism')
 }
 
 /** Validate and default the runtime configuration. */
@@ -76,7 +76,7 @@ export function resolveRuntimeConfig(config: IndexContextRuntimeConfig = {}): Re
   const engineOptions = resolveIndexContextOptions(config)
   const persistDebounceMs = config.persistDebounceMs ?? 50
   if (typeof persistDebounceMs !== 'number' || !Number.isFinite(persistDebounceMs) || persistDebounceMs < 0) {
-    throw new Error(`index-context: persistDebounceMs (${String(persistDebounceMs)}) must be a non-negative number`)
+    throw new Error(`index-library-context-mechanism: persistDebounceMs (${String(persistDebounceMs)}) must be a non-negative number`)
   }
   return Object.freeze({
     mode: engineOptions.mode,
@@ -179,7 +179,7 @@ export class IndexContextRuntime {
 
   private trackSnapshotWrite(sessionId: string, write: Promise<unknown>): Promise<void> {
     const tracked = write.then(() => undefined, (error: unknown) => {
-      this.warn(`index-context: failed to write session snapshot for ${sessionId}: ${String(error)}`)
+      this.warn(`index-library-context-mechanism: failed to write session snapshot for ${sessionId}: ${String(error)}`)
     })
     this.snapshotWrites.add(tracked)
     this.latestSnapshotWrite.set(sessionId, tracked)
@@ -301,7 +301,7 @@ export class IndexContextRuntime {
           }
           this.persistSnapshot(sessionId)
         } catch (error: unknown) {
-          this.warn(`index-context: turn ingestion failed for session ${sessionId}: ${String(error)}`)
+          this.warn(`index-library-context-mechanism: turn ingestion failed for session ${sessionId}: ${String(error)}`)
         }
         return {
           ingestedTurnId: record.turnId,
@@ -327,7 +327,7 @@ export class IndexContextRuntime {
         return decision.turnIds
       }
     } catch (error: unknown) {
-      this.warn(`index-context: partial turn adoption failed for session ${sessionId}: ${String(error)}`)
+      this.warn(`index-library-context-mechanism: partial turn adoption failed for session ${sessionId}: ${String(error)}`)
     }
     return []
   }
@@ -372,7 +372,7 @@ export class IndexContextRuntime {
       this.persistSnapshot(sessionId)
       return { archived: true, content: decision.content }
     } catch (error: unknown) {
-      this.warn(`index-context: tool output archiving failed for session ${sessionId}: ${String(error)}`)
+      this.warn(`index-library-context-mechanism: tool output archiving failed for session ${sessionId}: ${String(error)}`)
       return { archived: false, content: input.text }
     }
   }
@@ -439,7 +439,7 @@ export class IndexContextRuntime {
         if (text !== undefined && this.engine.backfillPendingSummary(sessionId, turn.turnId, text)) replaced += 1
       } catch (error: unknown) {
         if (aborted(signal)) throw error
-        this.warn(`index-context: turn summary failed for turn ${turn.turnId}: ${String(error)}`)
+        this.warn(`index-library-context-mechanism: turn summary failed for turn ${turn.turnId}: ${String(error)}`)
       }
     }
     if (replaced > 0) this.persistSnapshot(sessionId)
@@ -482,7 +482,7 @@ export class IndexContextRuntime {
       })
     } catch (error: unknown) {
       if (aborted(signal)) throw error
-      this.warn(`index-context: library index summarization failed for session ${sessionId}: ${String(error)}`)
+      this.warn(`index-library-context-mechanism: library index summarization failed for session ${sessionId}: ${String(error)}`)
       return undefined
     }
   }

@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import type { RawTurnRecord } from '../src/core/types.js'
 
 /** Fresh temporary directory. */
-export function makeTempDir(prefix = 'index-context-'): string {
+export function makeTempDir(prefix = 'index-library-context-mechanism-'): string {
   return mkdtempSync(join(tmpdir(), prefix))
 }
 

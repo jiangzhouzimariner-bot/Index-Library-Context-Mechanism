@@ -1,7 +1,7 @@
 /**
  * Public entry of the host-neutral two-tier indexed context core.
  *
- * @module index-library-context/core
+ * @module index-library-context-mechanism/core
  */
 export * from './types.js'
 export * from './summarizer.js'

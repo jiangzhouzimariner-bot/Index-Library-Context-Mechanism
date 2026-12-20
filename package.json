@@ -1,5 +1,5 @@
 {
-  "name": "index-library-context",
+  "name": "index-library-context-mechanism",
   "version": "0.1.0",
   "description": "Host-agnostic two-tier lossless index library: byte-locked KV-cache-stable context, immutable Tier-1 turn summaries, sideways-merged Tier-2 libraries, and a lossless cold ledger with ephemeral retrieval tools.",
   "license": "Apache-2.0",

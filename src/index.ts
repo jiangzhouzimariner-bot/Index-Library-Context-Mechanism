@@ -8,7 +8,7 @@
  *   packs, the three retrieval tools) plus the `SurfaceInstruction` contract a
  *   host applies to its own surface.
  *
- * @module index-library-context
+ * @module index-library-context-mechanism
  */
 export { IndexContextRuntime, resolveRuntimeConfig, defaultDataDir, SNAPSHOT_NAME, MAX_READ_LINES, DEFAULT_READ_LINES, DEFAULT_ARCHIVE_LINES } from './adapter/runtime.js'
 export type {

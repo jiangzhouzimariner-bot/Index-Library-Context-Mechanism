@@ -1,4 +1,4 @@
-# Index Library Context Mechanism
+# Index-Library-Context-Mechanism
 
 A two-tier lossless index library — a byte-locked, KV-cache-friendly replacement
 for destructive LLM compaction. Host-agnostic: the engine and the adapter layer are
@@ -379,7 +379,7 @@ signal (context-window overflow or a manual compact request) triggers a collisio
 `renderIndexContextPrompt` / `views` produce the model-facing text.
 
 ```ts
-import { IndexContextEngine } from 'index-library-context/core'
+import { IndexContextEngine } from 'index-library-context-mechanism/core'
 
 const engine = new IndexContextEngine({ mode: 'freeze', hotWindowTurns: 4, indexMaxChars: 200 })
 engine.ingestTurn('session-1', rawTurnRecord)     // cold ledger + scheduled pre-compaction
@@ -442,7 +442,7 @@ enumerating earlier transient tool results on its surface.
 | `strictGrounding` | boolean | `true` | inject the strict anti-hallucination rule into the system prompt |
 | `maxSessions` | integer in [1, 100000] | `32` | maximum session states kept in memory; the oldest session is evicted to disk when exceeded |
 | `toolOutputMaxBytes` | integer in [256, 100000000] | `2048` | tool outputs larger than this many UTF-8 bytes are archived to disk |
-| `dataDir` | path | `$INDEX_CONTEXT_HOME` or `~/.index-context` | root for the archive and session snapshots |
+| `dataDir` | path | `$INDEX_LIBRARY_CONTEXT_MECHANISM_HOME` or `~/.index-library-context-mechanism` | root for the archive and session snapshots |
 | `persistDebounceMs` | number ≥ 0 | `50` | debounce for session snapshot writes |
 
 ### The model-facing tools
@@ -482,7 +482,7 @@ only when the host supplies no `summarizeTurn` summary-model hook):
 ## Where data lives
 
 ```
-$INDEX_CONTEXT_HOME/archive/                    # or ~/.index-context/archive/
+$INDEX_LIBRARY_CONTEXT_MECHANISM_HOME/archive/                    # or ~/.index-library-context-mechanism/archive/
 ├── .index/<archive_id>.json                    # metadata for archived tool outputs
 └── <session-segment>/
     ├── <archive_id>.txt                        # verbatim archived tool output
@@ -538,4 +538,4 @@ smoke import of the built entries on Node 22 and 24.
 
 ## License
 
-Apache-2.0 © the index-library-context authors — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0 © Index-Library-Context-Mechanism authors — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

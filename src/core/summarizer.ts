@@ -11,7 +11,7 @@
  * whenever the character budget can hold it; the final text never exceeds
  * `maxChars`.
  *
- * @module index-library-context/core/summarizer
+ * @module index-library-context-mechanism/core/summarizer
  */
 import type { RawTurnRecord } from './types.js'
 

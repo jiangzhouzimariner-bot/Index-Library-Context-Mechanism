@@ -6,7 +6,7 @@
  * a host integrates by normalizing its own events into the shapes below and
  * applying the returned {@link SurfaceInstruction}s to its surface.
  *
- * @module index-library-context/adapter/types
+ * @module index-library-context-mechanism/adapter/types
  */
 
 import type { IndexMode, RawTurnRecord, TurnEventInput } from '../core/index.js'
@@ -27,7 +27,7 @@ export interface IndexContextRuntimeConfig {
   toolOutputMaxBytes?: number
   /**
    * Root data directory for the tool-output archive and session snapshots.
-   * Defaults to `$INDEX_CONTEXT_HOME` when set, otherwise `~/.index-context`.
+   * Defaults to `$INDEX_LIBRARY_CONTEXT_MECHANISM_HOME` when set, otherwise `~/.index-library-context-mechanism`.
    */
   dataDir?: string
   /** Debounce for session snapshot writes in milliseconds. Defaults to 50. */

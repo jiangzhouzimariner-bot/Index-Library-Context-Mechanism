@@ -1,7 +1,7 @@
 /**
  * Pure turn ingestion and raw-ledger helpers.
  *
- * @module index-library-context/core/turn
+ * @module index-library-context-mechanism/core/turn
  */
 import type { RawTranscriptEntry, RawTurnRecord } from './types.js'
 
