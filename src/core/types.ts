@@ -7,8 +7,8 @@
  * - **Tier-2** is a library: a high-density, name-carrying digest of many Tier-1
  *   summaries. It has **no parent directory** — libraries only merge sideways.
  *
- * Nothing in `src/core` imports Cordis or any harness runtime package, so the
- * engine can be unit tested on its own and embedded in any host.
+ * Nothing in `src/core` imports any host runtime package, so the engine can
+ * be unit tested on its own and embedded in any host.
  *
  * @module index-library-context/core/types
  */

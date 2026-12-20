@@ -2,7 +2,7 @@
  * Host-neutral adapter runtime: wires the pure `src/core` engine into any host
  * harness through a small normalized event/surface contract.
  *
- * Responsibilities (all host-neutral, zero Cordis/dsh imports):
+ * Responsibilities (all host-neutral, zero host-runtime imports):
  * - live turn ingestion from normalized {@link AdapterTurnEvent}s, sharing the
  *   same reducer as cold-ledger rebuilds;
  * - a tool-output guard: outputs above `toolOutputMaxBytes` are archived to disk

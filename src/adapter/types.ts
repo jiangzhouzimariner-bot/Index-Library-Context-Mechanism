@@ -2,9 +2,9 @@
  * Host-neutral vocabulary for the generic adapter layer.
  *
  * The adapter sits between a host harness (any agent loop / session store) and
- * the pure engine in `src/core`. Nothing here imports Cordis or any dsh
- * package: a host integrates by normalizing its own events into the shapes
- * below and applying the returned {@link SurfaceInstruction}s to its surface.
+ * the pure engine in `src/core`. Nothing here imports a host runtime package:
+ * a host integrates by normalizing its own events into the shapes below and
+ * applying the returned {@link SurfaceInstruction}s to its surface.
  *
  * @module index-library-context/adapter/types
  */

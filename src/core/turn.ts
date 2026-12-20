@@ -305,5 +305,5 @@ export function parseTurnId(value: unknown): number | undefined {
   return undefined
 }
 
-/** Failure text shared by the generic and DSH `get_turn_raw` tools. */
+/** Failure text for a `get_turn_raw` call targeting an unknown turn id. */
 export const MISSING_TURN_RESULT = "does not exist in this session's cold ledger"

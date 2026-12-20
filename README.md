@@ -13,10 +13,6 @@ ephemeral retrieval tools.
 
 Apache-2.0 · TypeScript · Node ≥ 20 · zero runtime dependencies
 
-> **dsh plugin:** the repository's default branch is `For-DSH`, which carries the
-> DeepSeek Harness Cordis plugin (`dsh.bundle` + `cordis.patch.yml`); this branch (`main`)
-> carries the host-agnostic engine and adapter.
-
 ---
 
 ## Architecture applicability — read this first
@@ -65,7 +61,7 @@ windows. Scheduled pre-compaction batches only run when `2n` turns fit inside th
   earlier turns into one library while keeping the interrupted turn's summary resident, and
   returns `{ retry: true }` — the event is **recoverable**.
 
-`src/core` has **zero harness/Cordis imports** and can be embedded in any host.
+`src/core` has **zero harness or framework runtime imports** and can be embedded in any host.
 
 ---
 
@@ -530,7 +526,7 @@ smoke import of the built entries on Node 22 and 24.
 
 ## Design notes
 
-- `src/core/` is pure TypeScript: no Cordis, no harness runtime imports. It is unit-testable on
+- `src/core/` is pure TypeScript: no harness or framework runtime imports. It is unit-testable on
   its own and portable to any host.
 - `src/adapter/` is the host-neutral adapter: a normalized event vocabulary, the
   `IndexContextRuntime` state machine, and `SurfaceInstruction`s. A host adapter only maps
@@ -542,4 +538,4 @@ smoke import of the built entries on Node 22 and 24.
 
 ## License
 
-Apache-2.0 © the dsh-plugin-index-context authors — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0 © the index-library-context authors — see [LICENSE](LICENSE) and [NOTICE](NOTICE).

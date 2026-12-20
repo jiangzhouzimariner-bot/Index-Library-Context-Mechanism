@@ -1,5 +1,5 @@
 /**
- * Public entry of the Cordis-free two-tier indexed context core.
+ * Public entry of the host-neutral two-tier indexed context core.
  *
  * @module index-library-context/core
  */

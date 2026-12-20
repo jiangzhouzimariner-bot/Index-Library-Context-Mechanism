@@ -18,7 +18,7 @@
  *    summaries and libraries, so batch `k + 1` always starts with batch `k`;
  * 2. recall counters never reach that text.
  *
- * It never imports Cordis or any host runtime package.
+ * It never imports any host runtime package.
  *
  * @module index-library-context/core/engine
  */
