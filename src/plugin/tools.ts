@@ -15,7 +15,7 @@
  * The two resident tools keep the minimal v1.0.0 schema: one required id; the
  * line limit stays an internal safety bound, never a model-facing knob.
  *
- * @module dsh-plugin-index-context/plugin/tools
+ * @module dsh-plugin-index-library-context-mechanism/plugin/tools
  */
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -31,7 +31,7 @@ export const DEFAULT_READ_LINES = 120
 function sessionIdOf(exec: Pick<ToolRunContext, 'agent'>): string {
   const session = exec.agent?.session
   if (session === undefined) {
-    throw new Error('index-context tools require an agent session (call them from inside a turn)')
+    throw new Error('index-library-context-mechanism tools require an agent session (call them from inside a turn)')
   }
   return String(session.id)
 }

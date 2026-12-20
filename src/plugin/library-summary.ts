@@ -1,7 +1,7 @@
 /**
  * Model-written Tier-2 library index.
  *
- * When the index-context compaction engine packs a library (context overflow
+ * When the index-library-context-mechanism compaction engine packs a library (context overflow
  * or `/compact`), it asks the conversation's own model to condense the member
  * Tier-1 summaries into one library index line. The deterministic
  * highest-recall digest stays as the fallback when no LLM service or route is
@@ -9,10 +9,10 @@
  * context window.
  *
  * The call goes through `ctx.llm.stream()` as one-shot auxiliary request
- * (`purpose: 'index-context-library'`) and never enters the Session log; only
+ * (`purpose: 'index-library-context-mechanism-library'`) and never enters the Session log; only
  * the bounded, sanitized index text is stored on the library record.
  *
- * @module dsh-plugin-index-context/plugin/library-summary
+ * @module dsh-plugin-index-library-context-mechanism/plugin/library-summary
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
@@ -20,7 +20,7 @@ import { summarizeAuxiliaryText } from './auxiliary-llm.js'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
-    'index-context-library': true
+    'index-library-context-mechanism-library': true
   }
 }
 
@@ -98,7 +98,7 @@ export async function summarizeLibraryIndex(
   input: LibraryIndexSummaryInput,
 ): Promise<string | undefined> {
   return await summarizeAuxiliaryText(ctx, {
-    purpose: 'index-context-library',
+    purpose: 'index-library-context-mechanism-library',
     sessionId: input.sessionId,
     provider: input.provider,
     model: input.model,

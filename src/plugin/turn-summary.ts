@@ -10,11 +10,11 @@
  * and a same-route summary model can reuse its cache.
  *
  * The call is a one-shot auxiliary request (`purpose:
- * 'index-context-turn-summary'`) and never enters the Session log. The
+ * 'index-library-context-mechanism-turn-summary'`) and never enters the Session log. The
  * deterministic fallback stays when no LLM service or route is available or
  * when the call fails.
  *
- * @module dsh-plugin-index-context/plugin/turn-summary
+ * @module dsh-plugin-index-library-context-mechanism/plugin/turn-summary
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { RequestMessage, ToolHistory, ToolSchema } from '@deepseek-ai/dsh-llm'
@@ -26,7 +26,7 @@ import { summarizeAuxiliaryText } from './auxiliary-llm.js'
 
 declare module '@deepseek-ai/dsh-llm/types' {
   interface LlmRequestPurposeMap {
-    'index-context-turn-summary': true
+    'index-library-context-mechanism-turn-summary': true
   }
 }
 
@@ -168,7 +168,7 @@ export async function summarizeTurnIndex(
     content: [{ type: 'text', text: renderTurnSummaryInstruction(input.turn, input.maxChars) }],
   }
   return await summarizeAuxiliaryText(ctx, {
-    purpose: 'index-context-turn-summary',
+    purpose: 'index-library-context-mechanism-turn-summary',
     sessionId: input.sessionId,
     provider: input.provider,
     model: input.model,

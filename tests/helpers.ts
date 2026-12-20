@@ -56,7 +56,7 @@ export interface PluginTestHarness {
 }
 
 /** Fresh temporary directory removed by {@link cleanupTempDir}. */
-export function makeTempDir(prefix = 'dsh-index-context-'): string {
+export function makeTempDir(prefix = 'dsh-index-library-context-mechanism-'): string {
   return mkdtempSync(join(tmpdir(), prefix))
 }
 
@@ -105,7 +105,7 @@ export async function mountHarness(
   // Every harness gets an isolated DSH_HOME so persisted engine snapshots and
   // tool-output archives never leak between tests.
   const previousDshHome = process.env.DSH_HOME
-  const dshHome = makeTempDir('dsh-index-context-home-')
+  const dshHome = makeTempDir('dsh-index-library-context-mechanism-home-')
   process.env.DSH_HOME = dshHome
   const restoreDshHome = (): void => {
     if (previousDshHome === undefined) delete process.env.DSH_HOME

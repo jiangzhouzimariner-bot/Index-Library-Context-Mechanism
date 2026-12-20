@@ -1,7 +1,7 @@
 /**
  * Pure turn ingestion and raw-ledger helpers.
  *
- * @module dsh-plugin-index-context/core/turn
+ * @module dsh-plugin-index-library-context-mechanism/core/turn
  */
 import type { RawTranscriptEntry, RawTurnRecord } from './types.js'
 

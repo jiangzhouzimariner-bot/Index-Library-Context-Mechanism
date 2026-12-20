@@ -168,7 +168,7 @@ describe('native-first: DSH built-in output is never intercepted', () => {
     expect(visible).not.toContain(SPILL_PLACEHOLDER_PREFIX)
     expect(visible).not.toContain('archive_id=')
     // Not one native result was copied into the plugin's fallback directory.
-    expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills'))).toBe(false)
+    expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills'))).toBe(false)
     cleanupTempDir(dirname(nativePath))
   })
 
@@ -200,7 +200,7 @@ describe('native-first: DSH built-in output is never intercepted', () => {
         : ''
       expect(rawText).toBe(result.text)
       expect(derivedText(session)).toContain('(Output capped. Showing lines 1-')
-      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills'))).toBe(false)
+      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills'))).toBe(false)
     } finally {
       cleanupTempDir(cwd)
     }
@@ -228,7 +228,7 @@ describe('native-first: DSH built-in output is never intercepted', () => {
       const nativePath = /Full formatted result stored at: (.+?)\. Use read/.exec(result.text)?.[1]
       expect(nativePath).toBeDefined()
       expect(readFileSync(nativePath as string, 'utf8')).toBe(payload)
-      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills'))).toBe(false)
+      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills'))).toBe(false)
     } finally {
       cleanupTempDir(spillRoot)
     }
@@ -260,7 +260,7 @@ describe('non-native fallback: plain spill file + native read retrieval', () => 
     expect(result.text.length).toBeLessThan(payload.length / 5)
 
     const path = spillPathOf(result.text)
-    const spillRoot = join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills', 'fallback-default')
+    const spillRoot = join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills', 'fallback-default')
     expect(dirname(path)).toBe(spillRoot)
     expect(readFileSync(path, 'utf8')).toBe(payload)
     finishTurn(session, 1, 2, 'dumped <turn_index>mcp dump saved</turn_index>')
@@ -335,7 +335,7 @@ describe('non-native fallback: plain spill file + native read retrieval', () => 
     expect(result.text).toContain('Use read with offset/limit, or grep this path to search within it.')
     expect(readFileSync(nativePath, 'utf8')).toBe(payload)
     // No second/plugin-local copy when the native backend owns the spill.
-    expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills'))).toBe(false)
+    expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills'))).toBe(false)
     cleanupTempDir(storeDir)
   })
 
@@ -358,7 +358,7 @@ describe('non-native fallback: plain spill file + native read retrieval', () => 
       expect(path.replace(/\\/g, '/')).toMatch(/\/session-[0-9a-f]{12}\/[0-9a-f]{12}-mcp__real__store\.txt$/)
       expect(readFileSync(path, 'utf8')).toBe(payload)
       // The plugin-local root is not used when the native backend saved the result.
-      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills'))).toBe(false)
+      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills'))).toBe(false)
     } finally {
       cleanupTempDir(spillRoot)
     }
@@ -424,7 +424,7 @@ describe('native read retrieves the plugin-owned fallback path through DSH files
       expect(spilled.text.startsWith(`${SPILL_PLACEHOLDER_PREFIX} tool=mcp__demo__pager;`)).toBe(true)
       const path = spillPathOf(spilled.text)
       // The spill lives below DSH_HOME, outside the sandbox cwd/workspace.
-      expect(path.startsWith(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'spills'))).toBe(true)
+      expect(path.startsWith(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'spills'))).toBe(true)
       expect(path.startsWith(cwd)).toBe(false)
       expect(readFileSync(path, 'utf8')).toBe(payload)
 
@@ -452,7 +452,7 @@ describe('native read retrieves the plugin-owned fallback path through DSH files
       expect(visible).toContain(path)
       expect(visible).toContain('(Showing lines 10-14 of 120. Use offset=15 to continue.)')
       expect(visible).toContain('(End of file - total 120 lines)')
-      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-context', 'archive', '.index'))).toBe(false)
+      expect(existsSync(join(process.env.DSH_HOME as string, 'plugins', 'index-library-context-mechanism', 'archive', '.index'))).toBe(false)
     } finally {
       cleanupTempDir(cwd)
     }

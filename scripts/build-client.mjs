@@ -12,7 +12,7 @@ import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const id = 'dsh-plugin-index-context'
+const id = 'dsh-plugin-index-library-context-mechanism'
 const external = ['react', 'react/jsx-runtime', '@deepseek-ai/dsh-client-ui-primitives/client']
 
 await build({

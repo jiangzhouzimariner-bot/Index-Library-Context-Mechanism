@@ -52,7 +52,7 @@ afterEach(async () => {
 
 describe('plugin lifecycle: exports and Config schema', () => {
   it('exports the standard Cordis plugin shape', () => {
-    expect(plugin.name).toBe('index-context')
+    expect(plugin.name).toBe('index-library-context-mechanism')
     expect(plugin.inject).toEqual(['sessions', 'tools', 'systemPrompt'])
     expect(typeof plugin.apply).toBe('function')
     expect(typeof plugin.Config).toBe('function')
@@ -367,7 +367,7 @@ describe('plugin lifecycle: session disposal frees in-memory state', () => {
 
 describe('plugin lifecycle: session snapshot persistence across reload', () => {
   it('persists engine state to the per-session archive directory on unload and restores it on reload', async () => {
-    const dataHome = makeTempDir('dsh-index-context-persist-')
+    const dataHome = makeTempDir('dsh-index-library-context-mechanism-persist-')
     const previous = process.env.DSH_HOME
     process.env.DSH_HOME = dataHome
     try {
@@ -386,13 +386,13 @@ describe('plugin lifecycle: session snapshot persistence across reload', () => {
       // per-test DSH_HOME; read it back before dispose removes it).
       const liveHome = process.env.DSH_HOME as string
       const engineSnapshot = engineBefore.snapshotSession('persist-session')
-      const archiveDir = `${liveHome}/plugins/index-context/archive`
+      const archiveDir = `${liveHome}/plugins/index-library-context-mechanism/archive`
       const { cpSync } = await import('node:fs')
       await engineBefore.archive.writeSessionSnapshot('persist-session', 'index-session.json', engineSnapshot)
       const persisted = `${archiveDir}/persist-session/index-session.json`
       expect(await (await import('node:fs/promises')).readFile(persisted, 'utf8')).toContain('persisted summary')
       // Emulate a process restart: copy the persisted directory into a new home.
-      const secondHome = makeTempDir('dsh-index-context-persist2-')
+      const secondHome = makeTempDir('dsh-index-library-context-mechanism-persist2-')
       cpSync(archiveDir, `${secondHome}/archive`, { recursive: true })
       await first.dispose()
       process.env.DSH_HOME = secondHome

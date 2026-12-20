@@ -2,7 +2,7 @@
  * Model-written Tier-2 library index tests.
  *
  * A pack (overflow or `/compact`) asks the routed model for the library index
- * line via `ctx.llm.stream({ purpose: 'index-context-library' })`. The
+ * line via `ctx.llm.stream({ purpose: 'index-library-context-mechanism-library' })`. The
  * deterministic highest-recall digest remains the fallback when no LLM service
  * or route exists, or when the auxiliary call fails.
  */
@@ -135,7 +135,7 @@ describe('summarizeLibraryIndex: one-shot auxiliary LLM call', () => {
     const call = fake.calls[0]
     expect(call?.provider).toBe('test-provider')
     expect(call?.model).toBe('test-model')
-    expect(call?.purpose).toBe('index-context-library')
+    expect(call?.purpose).toBe('index-library-context-mechanism-library')
     expect(call?.sessionId).toBe('library-summary-unit')
     expect(call?.system).toContain('Tier-2 library index')
     expect(text).toBeDefined()
@@ -227,7 +227,7 @@ describe('library pack with a model-written index', () => {
     const call = fake.calls[0]
     expect(call?.provider).toBe('test-provider')
     expect(call?.model).toBe('test-model')
-    expect(call?.purpose).toBe('index-context-library')
+    expect(call?.purpose).toBe('index-library-context-mechanism-library')
     const userMessage = call?.messages[0]
     const promptText = userMessage?.content.map(block => block.type === 'text' ? block.text : '').join('') ?? ''
     expect(promptText).toContain('Library range: turns 1-3 (3 turns).')
@@ -239,7 +239,7 @@ describe('library pack with a model-written index', () => {
     const afterTypes = session.snapshotEvents().map(event => event.type)
     expect(afterTypes.slice(0, beforeTypes.length)).toEqual(beforeTypes)
     expect(afterTypes.slice(beforeTypes.length)).toEqual([
-      'compaction/start', 'compaction/summary', 'user/message', 'compaction/end', 'plugin:index-context/pack',
+      'compaction/start', 'compaction/summary', 'user/message', 'compaction/end', 'plugin:index-library-context-mechanism/pack',
     ])
   })
 
@@ -265,7 +265,7 @@ describe('library pack with a model-written index', () => {
     expect(fake.calls).toHaveLength(1)
     expect(fake.calls[0]?.provider).toBe('summary-provider')
     expect(fake.calls[0]?.model).toBe('summary-model')
-    expect(fake.calls[0]?.purpose).toBe('index-context-library')
+    expect(fake.calls[0]?.purpose).toBe('index-library-context-mechanism-library')
     expect(compaction.currentEngine.libraries('library-summary-override')[0]?.name).toBe('Override library index')
   })
 
@@ -413,8 +413,8 @@ describe('IndexContextCompactionEngine: model-library reuse and summary route lo
     const summaryEvent = session.snapshotEvents().find(event => event.type === 'compaction/summary')
     expect(summaryEvent?.type).toBe('compaction/summary')
     if (summaryEvent?.type === 'compaction/summary') {
-      expect(summaryEvent.data.provider).toBe('index-context')
-      expect(summaryEvent.data.model).toBe('deterministic-index-context')
+      expect(summaryEvent.data.provider).toBe('index-library-context-mechanism')
+      expect(summaryEvent.data.model).toBe('deterministic-index-library-context-mechanism')
     }
   })
 })

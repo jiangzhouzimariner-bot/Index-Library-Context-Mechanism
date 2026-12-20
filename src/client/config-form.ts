@@ -1,5 +1,5 @@
 /**
- * Staged configuration form over the Host's `index-context` settings
+ * Staged configuration form over the Host's `index-library-context-mechanism` settings
  * namespace. Shared by the Plugins page's `plugins.bundle.config` entry and
  * its injection face (`useIndexContextForm`).
  */
@@ -11,10 +11,10 @@ import {
   type SettingsFormShell,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 
-/** Namespace of the index-context settings section. */
-export const INDEX_CONTEXT_NAMESPACE = 'index-context'
+/** Namespace of the index-library-context-mechanism settings section. */
+export const INDEX_LIBRARY_CONTEXT_MECHANISM_NAMESPACE = 'index-library-context-mechanism'
 
-/** Volatile fields of the `index-context` settings section. */
+/** Volatile fields of the `index-library-context-mechanism` settings section. */
 export interface IndexContextSettings {
   mode?: 'freeze' | 'rolling'
   hotWindowTurns?: number
@@ -100,12 +100,12 @@ const FALLBACK_OUTPUT_ENABLED_FIELD: SettingsFieldSpec = {
   },
 }
 
-/** Bridges the `index-context` scope onto the configuration page's staged form. */
+/** Bridges the `index-library-context-mechanism` scope onto the configuration page's staged form. */
 export class IndexContextFormController {
   private readonly form: SettingsFormModel<IndexContextSettings>
   private readonly store: SnapshotStore<IndexContextFormState>
 
-  /** @param scope - the bound settings scope for the `index-context` namespace. */
+  /** @param scope - the bound settings scope for the `index-library-context-mechanism` namespace. */
   constructor(scope: SettingsFormScope<IndexContextSettings>) {
     const specs: SettingsFieldSpec[] = [
       MODE_FIELD,

@@ -1,4 +1,4 @@
-# dsh-plugin-index-context bundle patch.
+# dsh-plugin-index-library-context-mechanism bundle patch.
 #
 # This layer replaces the stock destructive LLM compaction backend
 # (`@deepseek-ai/dsh-compaction-basic`) with the two-tier indexed context
@@ -9,5 +9,5 @@
   disabled: true
 
 - insert:
-    - id: index-context
-      name: dsh-plugin-index-context
+    - id: index-library-context-mechanism
+      name: dsh-plugin-index-library-context-mechanism

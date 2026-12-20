@@ -1,7 +1,7 @@
 /**
  * Package entry: the Cordis plugin (`name`, `inject`, `Config`, `apply`).
  *
- * @module dsh-plugin-index-context
+ * @module dsh-plugin-index-library-context-mechanism
  */
 export { name, inject, Config, apply } from './plugin/index.js'
 export type { IndexContextConfig } from './plugin/index.js'

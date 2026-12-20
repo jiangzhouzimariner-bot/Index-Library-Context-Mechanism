@@ -10,7 +10,7 @@
  * Nothing in `src/core` imports `@deepseek-ai/cordis` or any dsh runtime
  * package, so the engine can be unit tested on its own and ported later.
  *
- * @module dsh-plugin-index-context/core/types
+ * @module dsh-plugin-index-library-context-mechanism/core/types
  */
 
 /** Archival rhythm: `freeze` batches to protect the KV prefix; `rolling` slides every turn. */
@@ -71,7 +71,7 @@ export const DEFAULT_MAX_SESSIONS = 32
 export function resolveIndexContextOptions(options: IndexContextOptions = {}): ResolvedIndexContextOptions {
   const mode = options.mode ?? 'freeze'
   if (mode !== 'freeze' && mode !== 'rolling') {
-    throw new Error(`index-context: mode must be "freeze" or "rolling" (got ${String(mode)})`)
+    throw new Error(`index-library-context-mechanism: mode must be "freeze" or "rolling" (got ${String(mode)})`)
   }
   const hotWindowTurns = options.hotWindowTurns ?? DEFAULT_HOT_WINDOW_TURNS
   const indexMaxChars = options.indexMaxChars ?? DEFAULT_INDEX_MAX_CHARS
@@ -92,7 +92,7 @@ export function resolveIndexContextOptions(options: IndexContextOptions = {}): R
 
 function assertIntegerRange(name: string, value: number, min: number, max: number): void {
   if (!Number.isInteger(value) || value < min || value > max) {
-    throw new Error(`index-context: ${name} (${String(value)}) must be an integer in [${min}, ${max}]`)
+    throw new Error(`index-library-context-mechanism: ${name} (${String(value)}) must be an integer in [${min}, ${max}]`)
   }
 }
 

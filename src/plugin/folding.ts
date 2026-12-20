@@ -12,7 +12,7 @@
  * `@messageProjection` definition, because dsh only allows `tool/result`
  * content rewrites through surface replacement.)
  *
- * @module dsh-plugin-index-context/plugin/folding
+ * @module dsh-plugin-index-library-context-mechanism/plugin/folding
  */
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { Message, ToolResultMessage } from '@deepseek-ai/dsh-llm'

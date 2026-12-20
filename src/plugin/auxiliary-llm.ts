@@ -6,7 +6,7 @@
  * the Session log, and returns undefined when the service/route is unavailable,
  * the stream fails to stop cleanly, or the model produced no usable text.
  *
- * @module dsh-plugin-index-context/plugin/auxiliary-llm
+ * @module dsh-plugin-index-library-context-mechanism/plugin/auxiliary-llm
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { BlockAssembler } from '@deepseek-ai/dsh-llm'
@@ -16,7 +16,7 @@ import { hardTruncateChars, normalizeSummaryText, sanitizeSummaryBody } from '..
 
 /** Inputs for one auxiliary summary request. */
 export interface AuxiliarySummaryRequest {
-  readonly purpose: 'index-context-library' | 'index-context-turn-summary'
+  readonly purpose: 'index-library-context-mechanism-library' | 'index-library-context-mechanism-turn-summary'
   readonly sessionId: SessionId
   readonly provider: string
   readonly model: string

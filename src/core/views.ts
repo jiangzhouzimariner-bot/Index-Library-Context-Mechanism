@@ -17,7 +17,7 @@
  * may appear before the summaries: any of them would change bytes that a KV
  * cache has already stored.
  *
- * @module dsh-plugin-index-context/core/views
+ * @module dsh-plugin-index-library-context-mechanism/core/views
  */
 import type { ArchivePage, LibraryRecord, TurnSummary } from './types.js'
 

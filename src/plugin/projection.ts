@@ -7,7 +7,7 @@
  * changed immutable copy of the message (same identity) keyed by its original
  * event sequence, exactly like dsh's own `image/offload` projection.
  *
- * @module dsh-plugin-index-context/plugin/projection
+ * @module dsh-plugin-index-library-context-mechanism/plugin/projection
  */
 import { freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message } from '@deepseek-ai/dsh-llm'
@@ -15,18 +15,18 @@ import type { SessionEvent, SessionMessageProjection, SessionSeq } from '@deepse
 import { stripTurnIndexTags } from '../core/summarizer.js'
 
 /** Plugin record type that requests tag stripping for listed assistant message seqs. */
-export const STRIP_RECORD_TYPE = 'plugin:index-context/strip' as const
+export const STRIP_RECORD_TYPE = 'plugin:index-library-context-mechanism/strip' as const
 
-/** Payload stored in one `plugin:index-context/strip` record. */
+/** Payload stored in one `plugin:index-library-context-mechanism/strip` record. */
 export interface StripRecordData {
   /** Event sequences of assistant messages whose `<turn_index>` tags should be hidden. */
   readonly seqs: readonly number[]
 }
 
 /** Plugin record type that records the mechanical recall weights a pack used. */
-export const PACK_RECORD_TYPE = 'plugin:index-context/pack' as const
+export const PACK_RECORD_TYPE = 'plugin:index-library-context-mechanism/pack' as const
 
-/** Payload stored in one `plugin:index-context/pack` record. */
+/** Payload stored in one `plugin:index-library-context-mechanism/pack` record. */
 export interface PackRecordData {
   /** Library id produced by the pack. */
   readonly libraryId: string
@@ -40,8 +40,8 @@ export interface PackRecordData {
 
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
-    'plugin:index-context/strip': StripRecordData
-    'plugin:index-context/pack': PackRecordData
+    'plugin:index-library-context-mechanism/strip': StripRecordData
+    'plugin:index-library-context-mechanism/pack': PackRecordData
   }
 }
 
@@ -94,7 +94,7 @@ export function messageHasTurnIndex(message: Pick<Message, 'content'>): boolean 
 let sharedStripTurnIndexProjection: SessionMessageProjection | undefined
 
 /**
- * Build the pure message-projection definition for `plugin:index-context/strip`.
+ * Build the pure message-projection definition for `plugin:index-library-context-mechanism/strip`.
  * It preserves every message identity and only replaces text content copies.
  * The stateless definition is shared across plugin reloads so live sessions
  * whose cached surface already referenced it remain valid.

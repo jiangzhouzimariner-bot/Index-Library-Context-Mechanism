@@ -189,7 +189,7 @@ describe('summarizeTurnIndex: full-prefix auxiliary call', () => {
     const call = fake.calls[0]
     expect(call?.provider).toBe('test-provider')
     expect(call?.model).toBe('test-model')
-    expect(call?.purpose).toBe('index-context-turn-summary')
+    expect(call?.purpose).toBe('index-library-context-mechanism-turn-summary')
     expect(call?.sessionId).toBe('turn-summary-unit')
     expect(call?.system).toBeUndefined()
     expect(call?.tools).toEqual(TEST_TOOLS)
@@ -264,7 +264,7 @@ describe('turn summary model: complete model input for the target turn', () => {
 
     expect(fake.calls).toHaveLength(1)
     const call = fake.calls[0]
-    expect(call?.purpose).toBe('index-context-turn-summary')
+    expect(call?.purpose).toBe('index-library-context-mechanism-turn-summary')
     expect(call?.provider).toBe('header-provider')
     expect(call?.model).toBe('header-model')
     expect(call?.system).toBeUndefined()
@@ -310,9 +310,9 @@ describe('turn summary model: complete model input for the target turn', () => {
     expect(await compaction.compactNow(agent as never, new AbortController().signal)).not.toBeNull()
 
     expect(fake.calls.map(call => call.purpose)).toEqual([
-      'index-context-turn-summary',
-      'index-context-turn-summary',
-      'index-context-library',
+      'index-library-context-mechanism-turn-summary',
+      'index-library-context-mechanism-turn-summary',
+      'index-library-context-mechanism-library',
     ])
     const turnOneContext = messageText(fake.calls[0])
     expect(turnOneContext).toContain('MAIN MODEL SYSTEM PROMPT')
@@ -365,7 +365,7 @@ describe('turn summary model: pre-step, freeze boundary, and route overrides', (
 
     expect(fake.calls).toHaveLength(1)
     const call = fake.calls[0]
-    expect(call?.purpose).toBe('index-context-turn-summary')
+    expect(call?.purpose).toBe('index-library-context-mechanism-turn-summary')
     expect(call?.provider).toBe('test-provider')
     expect(call?.model).toBe('test-model')
     expect(call?.sessionId).toBe('summary-next-turn')
@@ -398,7 +398,7 @@ describe('turn summary model: pre-step, freeze boundary, and route overrides', (
       text: 'Summary before freeze',
       source: 'model',
     })
-    expect(fake.calls.map(call => call.purpose)).toEqual(['index-context-turn-summary'])
+    expect(fake.calls.map(call => call.purpose)).toEqual(['index-library-context-mechanism-turn-summary'])
     // Once frozen, a late summary is refused.
     expect(compaction.currentEngine.backfillPendingSummary('summary-before-freeze', 1, 'late')).toBe(false)
   })
@@ -479,7 +479,7 @@ describe('turn summary model: fallback behavior and compression paths', () => {
     const result = await compaction.compactNow(agent as never, new AbortController().signal)
     expect(result).not.toBeNull()
 
-    expect(fake.calls.map(call => call.purpose)).toEqual(['index-context-turn-summary', 'index-context-library'])
+    expect(fake.calls.map(call => call.purpose)).toEqual(['index-library-context-mechanism-turn-summary', 'index-library-context-mechanism-library'])
     expect(messageText(fake.calls[0])).toContain('partial fix in auth/guard.ts without a tag')
     expect(messageText(fake.calls[1])).toContain('[turn 1] Turn 1 summary about auth/guard.ts')
 
@@ -516,7 +516,7 @@ describe('turn summary model: fallback behavior and compression paths', () => {
 
     expect(await runRequestError(ctx, agent, 'CONTEXT_WINDOW_EXCEEDED')).toEqual({ kind: 'retry' })
 
-    expect(fake.calls.map(call => call.purpose)).toEqual(['index-context-turn-summary', 'index-context-library'])
+    expect(fake.calls.map(call => call.purpose)).toEqual(['index-library-context-mechanism-turn-summary', 'index-library-context-mechanism-library'])
     expect(messageText(fake.calls[0])).toContain('interrupted before it finished')
     expect(messageText(fake.calls[0])).toContain('partial work on cache layer')
     const summary = compaction.currentEngine.summaryOf('summary-overflow', 2)

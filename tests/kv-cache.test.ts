@@ -100,7 +100,7 @@ describe('KV Cache stability: plugin freeze mode keeps earlier checkpoint nodes 
   const originalDshHome = process.env.DSH_HOME
 
   beforeAll(() => {
-    dataHome = makeTempDir('dsh-index-context-kv-')
+    dataHome = makeTempDir('dsh-index-library-context-mechanism-kv-')
     process.env.DSH_HOME = dataHome
   })
 

@@ -2,12 +2,12 @@
  * Prompts injected through `ctx.systemPrompt`: the strict grounding rule and
  * the model-authored `<turn_index>` output contract.
  *
- * @module dsh-plugin-index-context/core/prompt
+ * @module dsh-plugin-index-library-context-mechanism/core/prompt
  */
 import { TURN_INDEX_CLOSE, TURN_INDEX_OPEN } from './summarizer.js'
 
 /** Name of the system prompt section registered by the plugin. */
-export const PROMPT_SECTION_NAME = 'index-context:grounding'
+export const PROMPT_SECTION_NAME = 'index-library-context-mechanism:grounding'
 
 /**
  * Render the model-facing output contract for immutable turn indexes.

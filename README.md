@@ -1,4 +1,4 @@
-# dsh-plugin-index-context
+# Index-Library-Context-Mechanism
 
 面向 **DeepSeek Harness (dsh)** 的两级无损索引库插件 —— 用「不可变单轮摘要 + 二级库」这两级目录
 替代破坏性的整段 LLM 压缩。每轮离开热窗口后成为 **一级不可变单轮摘要（Tier-1）**，由独立的总结模型
@@ -224,7 +224,7 @@ For-DSH 原生优先策略全部在 `src/plugin` 适配层、配置、测试与�
 ### 两级目录（严禁搞反）
 
 - **一级 Tier-1 —— 不可变单轮摘要。** 每轮由独立的总结模型写出（`purpose:
-  'index-context-turn-summary'`），主模型不再需要输出 `<turn_index>`；历史上已经带有
+  'index-library-context-mechanism-turn-summary'`），主模型不再需要输出 `<turn_index>`；历史上已经带有
   `<turn_index>` 的回复仍会被向后兼容地提取。总结模型收到的是**该轮完整模型可见上下文**：系统提示、
   请求头里的完整工具定义、已有摘要 / checkpoint、热窗口全量轮次、该轮临时进入上下文的工具输出、
   `open_library` / `get_turn_raw` 等回读结果；这些消息按主模型表面原样排列，只在末尾追加一段摘要指令，
@@ -331,7 +331,7 @@ For-DSH 原生优先策略全部在 `src/plugin` 适配层、配置、测试与�
   `fallbackOutputMaxBytes`（默认 `65536` 字节 = 64 KiB）。非本机执行目标（`exec.host`）、混合 / 图片结果、
   插件自己的检索工具一律不拦截。挂载了 DSH 原生 `ctx.spillStore` 时优先调用 `saveText({ owner, source, suggestedName, content })`，
   使用它返回的 `locator` 与 `retrievalHint`；未挂载时才写到
-  `$DSH_HOME/plugins/index-context/spills/<session-segment>/<安全化工具名>-<随机>.txt`（可用 `fallbackSpillDirectory` 改根目录）。
+  `$DSH_HOME/plugins/index-library-context-mechanism/spills/<session-segment>/<安全化工具名>-<随机>.txt`（可用 `fallbackSpillDirectory` 改根目录）。
   写本地文件前会通过 `ctx.fs.processPathFromHostPath()` 映射成 native `read` 可寻址的路径；映射失败、磁盘写失败或
   `saveText` 拒绝时都记录 warning 并保留原始输出，工具调用不会因此报错。
 - **占位只给路径与首尾预览。** 形如 `[tool output spilled: tool=…; bytes=…; lines=…]`，后接
@@ -358,7 +358,7 @@ dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context
 dsh plugin --profile web add github:jiangzhouzimariner-bot/Index-Library-Context-Mechanism#For-DSH
 
 # 本地检出（开发用）
-dsh plugin --profile web add link:D:\dsh-plugin-index-context
+dsh plugin --profile web add link:D:\Index-Library-Context-Mechanism
 ```
 
 包内声明了 `dsh.bundle.patch`（连同 `dsh.manifestVersion: 1` 与 `engines.dsh`），因此
@@ -370,8 +370,8 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
   disabled: true          # 停用官方破坏性压缩后端
 
 - insert:
-    - id: index-context
-      name: dsh-plugin-index-context
+    - id: index-library-context-mechanism
+      name: dsh-plugin-index-library-context-mechanism
 ```
 
 官方 `/compact` 命令照常可用 —— 它调用 `ctx.compaction.compactNow()`，而该服务由本插件提供。
@@ -387,7 +387,7 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 {
   "dsh": {
     "profile": {
-      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-plugin-index-context"]
+      "bundles": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app", "dsh-plugin-index-library-context-mechanism"]
     }
   }
 }
@@ -400,8 +400,8 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
   disabled: true
 
 - insert:
-    - id: index-context
-      name: dsh-plugin-index-context
+    - id: index-library-context-mechanism
+      name: dsh-plugin-index-library-context-mechanism
       config:
         mode: freeze
         hotWindowTurns: 4
@@ -439,7 +439,7 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | `librarySummaryModel` | 字符串 | 未设置 | 同一次 Tier-2 库索引调用所用的模型 id；留空跟随会话当前路由的模型（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryProvider` 相互独立覆盖 |
 | `fallbackOutputEnabled` | 布尔 | `true` | 是否启用**仅针对非原生工具**（自定义 / MCP）的薄输出兜底。DSH 内置 bash、read、web_fetch 等永远不受它影响；设为 `false` 时完全不拦截非原生结果 |
 | `fallbackOutputMaxBytes` | 整数 512–16777216 | `65536` | 非原生本机纯文本结果的 UTF-8 字节阈值（默认 64 KiB）。严格大于该值才写入 spill 文件并替换为「路径 + 首尾预览」；原生工具不读取此阈值 |
-| `fallbackSpillDirectory` | 字符串 | 未设置 | 未挂载 DSH `ctx.spillStore` 时插件自己写兜底文件的根目录；留空为 `$DSH_HOME/plugins/index-context/spills`（或 `~/.dsh/plugins/index-context/spills`）。挂载了原生 spill 后端时由 DSH 后端决定路径，此字段不参与 |
+| `fallbackSpillDirectory` | 字符串 | 未设置 | 未挂载 DSH `ctx.spillStore` 时插件自己写兜底文件的根目录；留空为 `$DSH_HOME/plugins/index-library-context-mechanism/spills`（或 `~/.dsh/plugins/index-library-context-mechanism/spills`）。挂载了原生 spill 后端时由 DSH 后端决定路径，此字段不参与 |
 
 三个兜底字段与其它配置一样都是 volatile，保存后立即生效。上限 / 下界由 Config schema 校验，配置表单也
 拒绝越界整数。核心通用引擎仍为旧宿主保留 `toolOutputMaxBytes` 等兼容参数（保持 `main` 分支的 core parity
@@ -447,11 +447,11 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 
 ### 在 dsh 界面中配置
 
-在 dsh web/desktop 界面的 **设置 → 索引库**，或 **插件** 页进入 `dsh-plugin-index-context`，都可打开
+在 dsh web/desktop 界面的 **设置 → 索引库**，或 **插件** 页进入 `dsh-plugin-index-library-context-mechanism`，都可打开
 同一份配置表单。表单可编辑全部十二个字段（`mode`、`hotWindowTurns`、`indexMaxChars`、`strictGrounding`、
 `maxSessions`、`turnSummaryProvider`、`turnSummaryModel`、`librarySummaryProvider`、`librarySummaryModel`、`fallbackOutputEnabled`、
 `fallbackOutputMaxBytes`、`fallbackSpillDirectory`），保存后写入 profile patch（Host settings 服务，
-命名空间 `index-context`）。只有点**保存**才会写入 —— 离开页面会丢弃未保存的修改；**重置**恢复
+命名空间 `index-library-context-mechanism`）。只有点**保存**才会写入 —— 离开页面会丢弃未保存的修改；**重置**恢复
 继承值 / schema 默认值。Config 字段均为 volatile，保存后立即在运行中的插件上生效，无需重启会话或
 重新加载插件；系统提示文本、轮换预备压缩轮数（n）、摘要字数上限、轮次摘要模型、库摘要模型与非原生兜底开关 / 阈值 /
 目录都读取当前值。手工编辑 profile 的 `cordis.patch.yml` 仍然有效。
@@ -504,7 +504,7 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ## 数据落盘位置
 
 ```
-$DSH_HOME/plugins/index-context/                # 或 ~/.dsh/plugins/index-context/
+$DSH_HOME/plugins/index-library-context-mechanism/                # 或 ~/.dsh/plugins/index-library-context-mechanism/
 ├── archive/
 │   ├── .index/<archive_id>.json                # 仅旧版本兼容归档的元数据（新流程不再写入）
 │   └── <session-segment>/
@@ -529,7 +529,7 @@ $DSH_HOME/plugins/index-context/                # 或 ~/.dsh/plugins/index-conte
 给新输出分配 `archive_id`。非原生兜底若由 DSH 原生 `ctx.spillStore` 保存，文件位置、命名与清理完全归
 DSH 的 spill 后端负责（本地后端默认位于 OS 临时目录的私有 `dsh-spill-*` 根）；只有未挂载原生后端时
 才写到上表的 `spills/`，这些是普通文本文件，没有索引或元数据，随数据目录保留直到手动清理。
-插件的 DSH 数据根固定为 `$DSH_HOME/plugins/index-context`（或 `~/.dsh/plugins/index-context`），
+插件的 DSH 数据根固定为 `$DSH_HOME/plugins/index-library-context-mechanism`（或 `~/.dsh/plugins/index-library-context-mechanism`），
 并显式把 `<root>/archive` 传给核心引擎作为快照 / 旧兼容数据目录；核心自身不依赖 DSH 路径。
 
 ---
@@ -579,4 +579,4 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 
 ## 许可
 
-Apache-2.0 © dsh-plugin-index-context authors —— 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。
+Apache-2.0 © Index-Library-Context-Mechanism authors —— 详见 [LICENSE](LICENSE) 与 [NOTICE](NOTICE)。

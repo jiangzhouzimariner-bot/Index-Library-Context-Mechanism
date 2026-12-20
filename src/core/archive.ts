@@ -7,7 +7,7 @@
  * is isolated by session id and survives context folding. Writes are atomic
  * (temp file + rename) and content-addressed by sha256.
  *
- * @module dsh-plugin-index-context/core/archive
+ * @module dsh-plugin-index-library-context-mechanism/core/archive
  */
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'

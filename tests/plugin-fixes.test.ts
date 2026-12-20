@@ -190,7 +190,7 @@ describe('plugin fixes: hydration, eviction, and compaction recovery', () => {
     const snapshotPath = join(
       process.env.DSH_HOME as string,
       'plugins',
-      'index-context',
+      'index-library-context-mechanism',
       'archive',
       sessionArchiveSegment('reload-compact'),
       'index-session.json',

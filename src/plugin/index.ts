@@ -24,7 +24,7 @@
  * `compaction/prune` + `SurfaceOp` replace protocol; the append-only raw log
  * is never modified.
  *
- * @module dsh-plugin-index-context/plugin/index
+ * @module dsh-plugin-index-library-context-mechanism/plugin/index
  */
 import { existsSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -71,7 +71,7 @@ export { Config } from './config.js'
 export type { Config as IndexContextConfig } from './config.js'
 
 /** Cordis plugin name used in loader diagnostics. */
-export const name = 'index-context'
+export const name = 'index-library-context-mechanism'
 
 /** Required dsh services. `compaction` is provided by this plugin itself. */
 export const inject: string[] = ['sessions', 'tools', 'systemPrompt']
@@ -123,9 +123,9 @@ interface ConnectionRouteLike {
 /** Root data directory for per-session engine snapshots and legacy archive display. */
 function defaultDataRoot(): string {
   const fromEnv = process.env.DSH_HOME
-  if (fromEnv !== undefined && fromEnv.length > 0) return `${fromEnv}/plugins/index-context`
+  if (fromEnv !== undefined && fromEnv.length > 0) return `${fromEnv}/plugins/index-library-context-mechanism`
   const home = process.env.USERPROFILE ?? process.env.HOME ?? process.cwd()
-  return `${home}/.dsh/plugins/index-context`
+  return `${home}/.dsh/plugins/index-library-context-mechanism`
 }
 
 /** Whether an open live builder recorded anything worth adopting. */
@@ -185,7 +185,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   const latestSnapshotWrite = new Map<string, Promise<void>>()
   const trackSnapshotWrite = (sessionId: string, write: Promise<unknown>): Promise<void> => {
     const tracked = write.then(() => undefined, (error: unknown) => {
-      warn(`index-context: failed to write session snapshot for ${sessionId}: ${String(error)}`)
+      warn(`index-library-context-mechanism: failed to write session snapshot for ${sessionId}: ${String(error)}`)
     })
     snapshotWrites.add(tracked)
     latestSnapshotWrite.set(sessionId, tracked)
@@ -317,7 +317,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       }
       persistSnapshot(sessionId)
     } catch (error: unknown) {
-      warn(`index-context: turn ingestion failed for session ${sessionId}: ${String(error)}`)
+      warn(`index-library-context-mechanism: turn ingestion failed for session ${sessionId}: ${String(error)}`)
     }
   }
 
@@ -338,7 +338,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       try {
         await engineEnsure(sessionId)
       } catch (error: unknown) {
-        warn(`index-context: session restore failed for session ${sessionId}: ${String(error)}`)
+        warn(`index-library-context-mechanism: session restore failed for session ${sessionId}: ${String(error)}`)
         return
       }
       ingestLoaded(sessionId, record)
@@ -364,7 +364,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       { archiveReader: false, turnIndexContract: false },
     ),
     interpolate: false,
-  }), 'index-context system prompt section')
+  }), 'index-library-context-mechanism system prompt section')
 
   // Hide legacy <turn_index> blocks from model-visible projected assistant
   // messages without touching the append-only raw log. `registerMessageProjection`'s
@@ -377,7 +377,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
   // ────────────────────────────── Tools ──────────────────────────────
 
   for (const tool of createIndexContextTools(engine)) {
-    ctx.effect(() => ctx.tools.register(tool), `index-context tool ${tool.name}`)
+    ctx.effect(() => ctx.tools.register(tool), `index-library-context-mechanism tool ${tool.name}`)
   }
 
   // ─────────────────────── Browser view state routes ───────────────────────
@@ -400,20 +400,20 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
           try {
             return await handler(new URL(request.url).searchParams)
           } catch (error) {
-            warn(`index-context: ${path} failed: ${String(error)}`)
+            warn(`index-library-context-mechanism: ${path} failed: ${String(error)}`)
             return json({ error: 'internal error' }, 500)
           }
         },
-      }), `index-context: ${path}`)
+      }), `index-library-context-mechanism: ${path}`)
     }
-    register('/api/index-context/state', async (params) => {
+    register('/api/index-library-context-mechanism/state', async (params) => {
       const sessionId = params.get('sessionId')
       if (sessionId === null || sessionId.length === 0) return json({ error: 'missing sessionId' }, 400)
       await ensureState(sessionId)
       const state = await collectIndexContextUiState(ctx, engine, sessionId)
       return state === undefined ? json({ error: 'session not found' }, 404) : json(state)
     })
-    register('/api/index-context/turn', async (params) => {
+    register('/api/index-library-context-mechanism/turn', async (params) => {
       const sessionId = params.get('sessionId')
       const rawTurn = params.get('turn')
       if (sessionId === null || sessionId.length === 0) return json({ error: 'missing sessionId' }, 400)
@@ -422,7 +422,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       const detail = await collectIndexContextTurnDetail(ctx, archive, sessionId, turnId)
       return detail === undefined ? json({ error: 'turn not found' }, 404) : json(detail)
     })
-    register('/api/index-context/archive', async (params) => {
+    register('/api/index-library-context-mechanism/archive', async (params) => {
       const sessionId = params.get('sessionId')
       const archiveId = params.get('archiveId')
       if (sessionId === null || sessionId.length === 0) return json({ error: 'missing sessionId' }, 400)
@@ -489,10 +489,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     } catch (error: unknown) {
       // The fallback is best-effort: disk/spill failures must never hide the
       // original result or turn a successful tool call into an error.
-      warn(`index-context: non-native tool output spill failed for session ${sessionId}: ${String(error)}`)
+      warn(`index-library-context-mechanism: non-native tool output spill failed for session ${sessionId}: ${String(error)}`)
       return accept
     }
-  }), 'index-context native-first tool output fallback')
+  }), 'index-library-context-mechanism native-first tool output fallback')
 
   // ─────────────────────── Turn ingestion ───────────────────────
 
@@ -514,7 +514,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     return seqs
   }
 
-  /** Append one ignorable `plugin:index-context/strip` record for the captured message seqs. */
+  /** Append one ignorable `plugin:index-library-context-mechanism/strip` record for the captured message seqs. */
   const appendStripRecord = (session: Session, seqs: readonly number[]): void => {
     if (seqs.length === 0) return
     try {
@@ -547,14 +547,14 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
           .map(event => event.seq)
         appendStripRecord(session, seqs)
       } catch (error: unknown) {
-        warn(`index-context: strip-record backfill failed for session ${sessionId}: ${String(error)}`)
+        warn(`index-library-context-mechanism: strip-record backfill failed for session ${sessionId}: ${String(error)}`)
       }
     })
   }
 
   ctx.effect(() => ctx.on('session/created', (session: Session) => {
     scheduleStripBackfill(session)
-  }), 'index-context strip record backfill')
+  }), 'index-library-context-mechanism strip record backfill')
   for (const session of ctx.sessions.list()) scheduleStripBackfill(session)
 
   ctx.effect(() => ctx.on('session/event', (session: Session, event: SessionEvent) => {
@@ -590,7 +590,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
         try {
           record = collectTurn(sessionId, turnId, normalizeSessionEvents(session.snapshotEvents()))
         } catch (error: unknown) {
-          warn(`index-context: turn recovery failed for session ${sessionId}: ${String(error)}`)
+          warn(`index-library-context-mechanism: turn recovery failed for session ${sessionId}: ${String(error)}`)
         }
       }
       if (record !== undefined) {
@@ -653,7 +653,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       default:
         return
     }
-  }), 'index-context turn ingestion')
+  }), 'index-library-context-mechanism turn ingestion')
 
   // ─────────────────────── Pre-step: fold, project ───────────────────────
   // There is no proactive percentage trigger: a normal step only folds earlier
@@ -678,10 +678,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       compactEngine.flushPending(session, signal)
     } catch (error: unknown) {
       // Pre-step housekeeping is best-effort; log the failure and continue the step.
-      if (!signal.aborted) warn(`index-context: pre-step housekeeping failed for session ${sessionId}: ${String(error)}`)
+      if (!signal.aborted) warn(`index-library-context-mechanism: pre-step housekeeping failed for session ${sessionId}: ${String(error)}`)
     }
     return next()
-  }), 'index-context pre-step')
+  }), 'index-library-context-mechanism pre-step')
 
   // ─────────────────────── Context overflow recovery ───────────────────────
 
@@ -701,10 +701,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
       if (result !== null) return { kind: 'retry' as const }
     } catch (error: unknown) {
       // Fall through to default handling.
-      warn(`index-context: overflow recovery failed for session ${sessionId}: ${String(error)}`)
+      warn(`index-library-context-mechanism: overflow recovery failed for session ${sessionId}: ${String(error)}`)
     }
     return next()
-  }), 'index-context overflow recovery')
+  }), 'index-library-context-mechanism overflow recovery')
 
   // ─────────────────────── Session disposal: free memory ───────────────────────
   // A disposed session is no longer live in the store; let queued mutations
@@ -735,7 +735,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     } else {
       cleanup()
     }
-  }), 'index-context session disposal')
+  }), 'index-library-context-mechanism session disposal')
 
   // ─────────────────────── Unload cleanup ───────────────────────
 
@@ -753,7 +753,7 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     stateReady.clear()
     eventQueues.clear()
     scannedStripSessions.clear()
-  }, 'index-context unload cleanup')
+  }, 'index-library-context-mechanism unload cleanup')
 }
 
 // Keeps the Agent type referenced for declaration emit without a runtime import.

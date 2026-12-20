@@ -117,7 +117,7 @@ if (bareEntries.some(entry => entry.options.name === 'plugins.bundle.config')) {
 }
 
 // 2. With configForms present, the bundle config page is registered while the
-//    Host serves the `index-context` settings namespace.
+//    Host serves the `index-library-context-mechanism` settings namespace.
 const entries = []
 const slots = makeSlots(entries)
 const requestedNamespaces = []
@@ -145,7 +145,7 @@ if (view === undefined) throw new Error('client plugin registered no conversatio
 if (view.options.label !== '索引库') throw new Error(`unexpected view tab label: ${String(view.options.label)}`)
 if (typeof view.component !== 'function') throw new Error('client view has no component')
 
-if (requestedNamespaces[0] !== 'index-context') throw new Error(`config form requested unexpected namespace: ${String(requestedNamespaces[0])}`)
+if (requestedNamespaces[0] !== 'index-library-context-mechanism') throw new Error(`config form requested unexpected namespace: ${String(requestedNamespaces[0])}`)
 const config = entries.find(entry => entry.options.name === 'plugins.bundle.config' && entry.options.key === pkg.name)
 if (config === undefined) throw new Error('client plugin registered no plugins.bundle.config entry keyed by the package name')
 if (typeof config.component !== 'function') throw new Error('config page has no component')
@@ -158,7 +158,7 @@ if (typeof face.hooks?.indexContextForm?.getSnapshot !== 'function') {
   throw new Error('config page inject face is missing the indexContextForm hook store')
 }
 
-for (const route of ['api/index-context/state', 'api/index-context/turn', 'api/index-context/archive']) {
+for (const route of ['api/index-library-context-mechanism/state', 'api/index-library-context-mechanism/turn', 'api/index-library-context-mechanism/archive']) {
   if (!source.includes(route)) throw new Error(`client view does not call ${route}`)
 }
 console.log('client bundle OK:', pkg.name, '/', view.options.id, '/ label', view.options.label, '/ config', config.options.key)

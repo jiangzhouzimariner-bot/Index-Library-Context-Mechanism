@@ -15,7 +15,7 @@
  * is no archive id and no plugin-owned reader. Any storage failure leaves the
  * original tool result untouched.
  *
- * @module dsh-plugin-index-context/plugin/output-fallback
+ * @module dsh-plugin-index-library-context-mechanism/plugin/output-fallback
  */
 import { randomBytes } from 'node:crypto'
 import { mkdir, unlink, writeFile } from 'node:fs/promises'

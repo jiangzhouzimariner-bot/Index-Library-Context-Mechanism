@@ -20,7 +20,7 @@
  *
  * It never imports Cordis or a dsh runtime package.
  *
- * @module dsh-plugin-index-context/core/engine
+ * @module dsh-plugin-index-library-context-mechanism/core/engine
  */
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -270,7 +270,7 @@ export class IndexContextEngine {
    */
   ingestTurn(sessionId: string, turn: RawTurnRecord): ArchiveDecision {
     if (!Number.isSafeInteger(turn.turnId) || turn.turnId <= 0) {
-      throw new Error(`index-context: turnId (${String(turn.turnId)}) must be a positive integer`)
+      throw new Error(`index-library-context-mechanism: turnId (${String(turn.turnId)}) must be a positive integer`)
     }
     const state = this.state(sessionId)
     const existing = state.turns.get(turn.turnId)
@@ -279,7 +279,7 @@ export class IndexContextEngine {
       // the completed record finally arrives, replace the raw record (keeping
       // both recall anchors) and refresh its pending summary if it is not frozen.
       if (existing.partial !== true || turn.partial === true) {
-        throw new Error(`index-context: turn ${turn.turnId} is already in the cold ledger; raw turns are immutable`)
+        throw new Error(`index-library-context-mechanism: turn ${turn.turnId} is already in the cold ledger; raw turns are immutable`)
       }
       const recalled = [...new Set([...(existing.recalledTurnIds ?? []), ...(turn.recalledTurnIds ?? [])])]
         .sort((a, b) => a - b)
@@ -580,7 +580,7 @@ export class IndexContextEngine {
       const index = frozenIds.indexOf(turnId)
       if (index === -1) continue
       if (index < frozenIds.length - requested.length) {
-        throw new Error(`index-context: keepResidentTurnIds must be a trailing suffix of the frozen turns (got ${turnId})`)
+        throw new Error(`index-library-context-mechanism: keepResidentTurnIds must be a trailing suffix of the frozen turns (got ${turnId})`)
       }
       residentCount += 1
     }
@@ -1194,11 +1194,11 @@ function normalizeSnapshotTurn(candidate: unknown): RawTurnRecord | undefined {
   })
 }
 
-/** Default archive root: `$INDEX_CONTEXT_HOME/archive` or `~/.index-context/archive`. */
+/** Default archive root: `$INDEX_LIBRARY_CONTEXT_MECHANISM_HOME/archive` or `~/.index-library-context-mechanism/archive`. */
 function defaultArchiveRoot(): string {
-  const home = process.env.INDEX_CONTEXT_HOME
+  const home = process.env.INDEX_LIBRARY_CONTEXT_MECHANISM_HOME
   if (home !== undefined && home.length > 0) return join(home, 'archive')
-  return join(homedir(), '.index-context', 'archive')
+  return join(homedir(), '.index-library-context-mechanism', 'archive')
 }
 
 /**

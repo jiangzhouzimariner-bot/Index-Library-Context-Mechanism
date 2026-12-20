@@ -8,7 +8,7 @@
  * time, so edits made through the UI settings page take effect without
  * remounting the plugin.
  *
- * @module dsh-plugin-index-context/plugin/config
+ * @module dsh-plugin-index-library-context-mechanism/plugin/config
  */
 import z from '@deepseek-ai/schemastery'
 import type { Volatile } from '@deepseek-ai/cordis'
@@ -84,7 +84,7 @@ export interface Config {
   /**
    * Directory for plugin-written fallback spill files when DSH's native
    * `ctx.spillStore` backend is not mounted. Defaults to
-   * `$DSH_HOME/plugins/index-context/spills` (or `~/.dsh/plugins/index-context/spills`).
+   * `$DSH_HOME/plugins/index-library-context-mechanism/spills` (or `~/.dsh/plugins/index-library-context-mechanism/spills`).
    */
   fallbackSpillDirectory?: string
 }
@@ -172,7 +172,7 @@ export const Config: z<Config, RuntimeConfig> = z.object({
     .volatile(),
   fallbackSpillDirectory: z
     .string()
-    .description('Local directory for fallback spill files when DSH ctx.spillStore is not mounted. Leave empty for $DSH_HOME/plugins/index-context/spills.')
+    .description('Local directory for fallback spill files when DSH ctx.spillStore is not mounted. Leave empty for $DSH_HOME/plugins/index-library-context-mechanism/spills.')
     .volatile(),
 })
 

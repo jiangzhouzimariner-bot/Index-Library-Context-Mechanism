@@ -3,11 +3,11 @@
  *
  * Served by three exact Fetch routes registered in `plugin/index.ts`:
  *
- * - `GET /api/index-context/state?sessionId=…` — ring composition, counters,
+ * - `GET /api/index-library-context-mechanism/state?sessionId=…` — ring composition, counters,
  *   and the index tree skeleton (libraries, resident turn indexes, hot window).
- * - `GET /api/index-context/turn?sessionId=…&turn=…` — one turn's raw context
+ * - `GET /api/index-library-context-mechanism/turn?sessionId=…&turn=…` — one turn's raw context
  *   text and its archived tool outputs, loaded when a turn index is opened.
- * - `GET /api/index-context/archive?sessionId=…&archiveId=…` — one archived
+ * - `GET /api/index-library-context-mechanism/archive?sessionId=…&archiveId=…` — one archived
  *   tool output's full text, loaded when that output is opened.
  *
  * Everything here is derived from Host state. `ctx.sessionQuery.observeSession`
@@ -21,7 +21,7 @@
  * display of historical `archive_id` tool outputs; the native-first adapter
  * never creates new ones and exposes no model-facing archive reader.
  *
- * @module dsh-plugin-index-context/plugin/ui-state
+ * @module dsh-plugin-index-library-context-mechanism/plugin/ui-state
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { isCompactCheckpointSource } from '@deepseek-ai/dsh-compaction'
@@ -92,7 +92,7 @@ export interface UiArchiveRef {
   readonly lines: number
 }
 
-/** Response of `GET /api/index-context/turn`. */
+/** Response of `GET /api/index-library-context-mechanism/turn`. */
 export interface IndexContextTurnDetail {
   readonly turnId: number
   /** Chronological raw conversation content of the turn. */
@@ -100,12 +100,12 @@ export interface IndexContextTurnDetail {
   readonly archives: readonly UiArchiveRef[]
 }
 
-/** Response of `GET /api/index-context/archive`. */
+/** Response of `GET /api/index-library-context-mechanism/archive`. */
 export interface IndexContextArchiveContent extends UiArchiveRef {
   readonly text: string
 }
 
-/** Full response of `GET /api/index-context/state`. */
+/** Full response of `GET /api/index-library-context-mechanism/state`. */
 export interface IndexContextUiState {
   readonly sessionId: string
   readonly occupancy: {
@@ -328,7 +328,7 @@ async function observe(
 /**
  * Collect the tree, counters and ring composition for one Session.
  * @param ctx - Host plugin context.
- * @param engine - index-context engine holding this session's state.
+ * @param engine - index-library-context-mechanism engine holding this session's state.
  * @param sessionId - owning Session id.
  * @returns the state, or undefined when the Session does not exist on this Host.
  */

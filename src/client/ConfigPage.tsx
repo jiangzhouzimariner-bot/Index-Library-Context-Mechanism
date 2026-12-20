@@ -1,5 +1,5 @@
 /**
- * Configuration form for the `index-context` namespace, rendered both on the
+ * Configuration form for the `index-library-context-mechanism` namespace, rendered both on the
  * dsh Plugins page (`plugins.bundle.config`) and as a Settings section
  * (`settings.section`).
  */
@@ -12,7 +12,7 @@ import { SettingsForm, SettingsValueField, Switch } from '@deepseek-ai/dsh-clien
 import type { InjectFace } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { IndexContextFormFace } from './config-form.ts'
 
-/** Props the renderer binds for the index-context configuration page. */
+/** Props the renderer binds for the index-library-context-mechanism configuration page. */
 export type ConfigPageProps = InjectFace<IndexContextFormFace> & {
   /** Present on the Plugins page; omitted by the Settings section entry. */
   readonly view?: 'summary' | 'page'
@@ -37,7 +37,7 @@ const STYLES = `
 `
 
 /**
- * Render the index-context configuration page, or its one-liner on the summary view.
+ * Render the index-library-context-mechanism configuration page, or its one-liner on the summary view.
  * @param props - the view asked for, the form snapshot, and its actions.
  * @returns the one-liner, or the settings form.
  */
@@ -88,7 +88,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
       >
         <div className="ic-cfg-field">
           <div className="ic-cfg-head">
-            <label className="ic-cfg-label" htmlFor="index-context-mode">窗口模式</label>
+            <label className="ic-cfg-label" htmlFor="index-library-context-mechanism-mode">窗口模式</label>
             {state.mode.overridden && (
               <>
                 <span className="ic-cfg-badge">已覆盖</span>
@@ -97,7 +97,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
             )}
           </div>
           <select
-            id="index-context-mode"
+            id="index-library-context-mechanism-mode"
             className="ic-cfg-select"
             value={state.mode.text}
             disabled={disabled}
@@ -110,7 +110,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         </div>
 
         <SettingsValueField
-          id="index-context-hot-window"
+          id="index-library-context-mechanism-hot-window"
           label="轮换预备压缩轮数（n）"
           hint="每批将最早 n 轮预备压缩为不可变摘要，热窗口最多保留 2n 轮；逐轮滚动模式下热窗口保留 n 轮。"
           numeric
@@ -124,7 +124,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
-          id="index-context-max-chars"
+          id="index-library-context-mechanism-max-chars"
           label="摘要字数上限"
           hint="单条轮摘要（Tier-1）与库索引摘要（Tier-2）的字符上限。"
           numeric
@@ -159,7 +159,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         </div>
 
         <SettingsValueField
-          id="index-context-max-sessions"
+          id="index-library-context-mechanism-max-sessions"
           label="会话缓存上限"
           hint="内存中保留的会话状态数，超出时最旧的落盘。"
           numeric
@@ -173,7 +173,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
-          id="index-context-turn-summary-provider"
+          id="index-library-context-mechanism-turn-summary-provider"
           label="轮次摘要模型 · 提供方"
           placeholder="跟随会话"
           hint="每轮结束后写 Tier-1 轮次摘要（传入该轮完整模型上下文）使用的模型；留空跟随当前会话。"
@@ -187,7 +187,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
-          id="index-context-turn-summary-model"
+          id="index-library-context-mechanism-turn-summary-model"
           label="轮次摘要模型 · 模型"
           placeholder="跟随会话"
           hint="留空跟随当前会话。"
@@ -201,7 +201,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
-          id="index-context-summary-provider"
+          id="index-library-context-mechanism-summary-provider"
           label="库索引摘要模型 · 提供方"
           placeholder="跟随会话"
           hint="压缩时写库索引使用的模型；留空跟随当前会话。"
@@ -215,7 +215,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
-          id="index-context-summary-model"
+          id="index-library-context-mechanism-summary-model"
           label="库索引摘要模型 · 模型"
           placeholder="跟随会话"
           hint="留空跟随当前会话。"
@@ -250,7 +250,7 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         </div>
 
         <SettingsValueField
-          id="index-context-fallback-max-bytes"
+          id="index-library-context-mechanism-fallback-max-bytes"
           label="兜底阈值（UTF-8 字节）"
           hint="非原生工具文本输出超过此值时写入 spill 文件，占位只带文件路径与首尾预览，由 DSH 原生 read 按 offset/limit 回读。默认 65536（64 KiB）。"
           numeric
@@ -264,10 +264,10 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
-          id="index-context-fallback-directory"
+          id="index-library-context-mechanism-fallback-directory"
           label="兜底 spill 目录"
           placeholder="跟随 DSH_HOME"
-          hint="仅在未挂载 DSH 原生 spillStore 时使用；留空为 $DSH_HOME/plugins/index-context/spills。"
+          hint="仅在未挂载 DSH 原生 spillStore 时使用；留空为 $DSH_HOME/plugins/index-library-context-mechanism/spills。"
           overriddenLabel="已覆盖"
           resetLabel="恢复"
           invalidLabel="格式无效"

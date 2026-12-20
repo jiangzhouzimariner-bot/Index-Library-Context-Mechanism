@@ -1,5 +1,5 @@
 {
-  "name": "dsh-plugin-index-context",
+  "name": "dsh-plugin-index-library-context-mechanism",
   "version": "0.1.0",
   "description": "A cache-stable long-term precise memory mechanism: KV cache stays stable, your agent almost never forgets, and not a single raw turn is lost — accurate recall without any vector DB.",
   "license": "Apache-2.0",

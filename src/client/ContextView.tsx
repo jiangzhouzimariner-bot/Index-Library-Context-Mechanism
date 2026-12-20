@@ -10,7 +10,7 @@
  * Every turn index opens to three things: 索引全文, 上下文 (loaded on demand)
  * and 落盘工具输出 (loaded on demand; each output opens its full text).
  *
- * Polls `GET api/index-context/state?sessionId=…` every two seconds while
+ * Polls `GET api/index-library-context-mechanism/state?sessionId=…` every two seconds while
  * mounted; turn detail and legacy archive text (compatibility display) load on demand.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -293,7 +293,7 @@ function ArchiveItem(props: {
   readonly archive: UiArchiveRef
 }): ReactElement {
   const { sessionId, archive } = props
-  const url = `api/index-context/archive?sessionId=${encodeURIComponent(sessionId)}&archiveId=${encodeURIComponent(archive.archiveId)}`
+  const url = `api/index-library-context-mechanism/archive?sessionId=${encodeURIComponent(sessionId)}&archiveId=${encodeURIComponent(archive.archiveId)}`
   const [content, load] = useLazyJson<UiArchiveContent>(url)
   return (
     <details className="ic-tree-item" onClick={openOnClick(load)}>
@@ -341,7 +341,7 @@ function ArchiveListItem(props: {
 
 function TurnNode(props: { readonly sessionId: string; readonly turn: UiTurnNode }): ReactElement {
   const { sessionId, turn } = props
-  const url = `api/index-context/turn?sessionId=${encodeURIComponent(sessionId)}&turn=${turn.turnId}`
+  const url = `api/index-library-context-mechanism/turn?sessionId=${encodeURIComponent(sessionId)}&turn=${turn.turnId}`
   const [detail, loadDetail] = useLazyJson<UiTurnDetail>(url)
   return (
     <details className="ic-tree-turn">
@@ -386,7 +386,7 @@ export function ContextView({ sessionId }: { sessionId?: string }): ReactElement
     const tick = async (): Promise<void> => {
       controller = new AbortController()
       try {
-        const response = await fetch(`api/index-context/state?sessionId=${encodeURIComponent(sessionId)}`, {
+        const response = await fetch(`api/index-library-context-mechanism/state?sessionId=${encodeURIComponent(sessionId)}`, {
           cache: 'no-store',
           signal: controller.signal,
         })

@@ -16,7 +16,7 @@
  * summaries; a collision packs earlier turns into one Tier-2 library and keeps
  * the interrupted turn's summary resident.
  *
- * @module dsh-plugin-index-context/plugin/compaction
+ * @module dsh-plugin-index-library-context-mechanism/plugin/compaction
  */
 import { randomUUID } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
@@ -562,7 +562,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
         }
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
-        this.warn(`index-context: turn summary failed for turn ${turn.turnId}: ${String(error)}`)
+        this.warn(`index-library-context-mechanism: turn summary failed for turn ${turn.turnId}: ${String(error)}`)
       }
     }
     if (replaced > 0) await this.persist(sessionId)
@@ -626,7 +626,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
       return name === undefined ? {} : { name, route: { provider, model } }
     } catch (error: unknown) {
       if (signal?.aborted === true) throw error
-      this.warn(`index-context: library index summarization failed, using deterministic digest: ${String(error)}`)
+      this.warn(`index-library-context-mechanism: library index summarization failed, using deterministic digest: ${String(error)}`)
       return {}
     }
   }
@@ -899,8 +899,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     },
   ): CompactionResult {
     const summary: ContentBlock[] = [{ type: 'text', text: checkpointText }]
-    const provider = options.summaryRoute?.provider ?? 'index-context'
-    const model = options.summaryRoute?.model ?? 'deterministic-index-context'
+    const provider = options.summaryRoute?.provider ?? 'index-library-context-mechanism'
+    const model = options.summaryRoute?.model ?? 'deterministic-index-library-context-mechanism'
     const shadowedRange = { start: shadowedSeqs[0] as SessionSeq, end: shadowedSeqs[shadowedSeqs.length - 1] as SessionSeq }
     const shadowedTokenCount = this.priceShadowed(session, shadowedSeqs)
     const compactionId = CompactionId(randomUUID())
