@@ -4,14 +4,17 @@
  * Exports the standard plugin shape (`name`, `inject`, `Config`, `apply`) and
  * wires the pure indexed-context engine into dsh services:
  * - `ctx.compaction` (an `IndexContextCompactionEngine`, replaces `compaction-basic`)
- * - `ctx.systemPrompt` (strict grounding + `<turn_index>` contract)
+ * - `ctx.systemPrompt` (strict grounding rule; the main model no longer writes
+ *   `<turn_index>` — a dedicated summary model writes Tier-1 summaries from
+ *   each turn's complete model input)
  * - `ctx.tools` (`open_library`, `get_turn_raw`) — only these two model tools
  * - `tools/post-execute` waterfall (native-first: DSH built-ins pass through;
  *   a thin configurable fallback spills only non-native custom/MCP output to a
  *   plain file readable by DSH's native `read` tool)
  * - `session/event` listeners (lossless turn ingestion; a compaction checkpoint is
  *   never ingested as user input; retrieval calls are recorded as read-backs)
- * - `agent/pre-step` (transient read folding, pending freeze-batch projection)
+ * - `agent/pre-step` (Tier-1 turn summaries, transient read folding, pending
+ *   freeze-batch projection)
  * - `agent/request-error` (context-overflow recovery: adopt every turn still
  *   injected, then weighted-pack the library)
  * - `sessions.registerMessageProjection` (`<turn_index>` tag stripping in projection)
@@ -286,8 +289,14 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     engine,
     options,
     () => ({
-      provider: readOptionalText(runtimeConfig.librarySummaryProvider),
-      model: readOptionalText(runtimeConfig.librarySummaryModel),
+      turn: {
+        provider: readOptionalText(runtimeConfig.turnSummaryProvider),
+        model: readOptionalText(runtimeConfig.turnSummaryModel),
+      },
+      library: {
+        provider: readOptionalText(runtimeConfig.librarySummaryProvider),
+        model: readOptionalText(runtimeConfig.librarySummaryModel),
+      },
     }),
     {
       ensureState: sessionId => ensureState(sessionId),
@@ -343,21 +352,22 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     child.effect(() => child.settings.configure({ auto: false }, ctx.fiber))
   })
 
-  // Strict grounding + <turn_index> output contract. The text is evaluated on
-  // every assembly so live settings edits update the prompt.
+  // Strict grounding rule. The text is evaluated on every assembly so live
+  // settings edits update the prompt. Tier-1 summaries are written by the
+  // dedicated summary model, so the main model gets no <turn_index> contract.
   ctx.effect(() => ctx.systemPrompt.section({
     name: PROMPT_SECTION_NAME,
     order: 250,
     text: () => renderIndexContextPrompt(
       readConfig(runtimeConfig.indexMaxChars, 200),
       readConfig(runtimeConfig.strictGrounding, true),
-      { archiveReader: false },
+      { archiveReader: false, turnIndexContract: false },
     ),
     interpolate: false,
   }), 'index-context system prompt section')
 
-  // Hide <turn_index> blocks from model-visible projected assistant messages
-  // without touching the append-only raw log. `registerMessageProjection`'s
+  // Hide legacy <turn_index> blocks from model-visible projected assistant
+  // messages without touching the append-only raw log. `registerMessageProjection`'s
   // disposer is bound to this plugin's fiber, so unload is automatic.
   const projectionType = String(STRIP_RECORD_TYPE)
   if (!ctx.sessions.messageProjections.some(item => String(item.type) === projectionType)) {
@@ -656,9 +666,10 @@ export function apply(ctx: Context, config: IndexContextConfig = {}): void {
     const sessionId = String(session.id)
     await ensureState(sessionId)
     try {
-      // 0) Backfill missing Tier-1 summaries (interrupted/cut-off turns) first,
-      // before the window rotation can freeze a pending fallback summary.
-      if (step === 1) await compactEngine.backfillMissingSummaries(session, agent.options, signal)
+      // 0) Write Tier-1 summaries for pending turns (normally the previous
+      // turn) from each turn's complete model input, before the window
+      // rotation can freeze a pending fallback summary.
+      if (step === 1) await compactEngine.summarizePendingTurns(session, agent.options, signal)
       if (signal.aborted) return next()
       const price = (message: Parameters<IndexContextCompactionEngine['priceMessage']>[0]): number => compactEngine.priceMessage(message)
       // 1) Fold transient read-backs from earlier turns into compact placeholders.

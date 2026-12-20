@@ -3,12 +3,14 @@
  *
  * Covers:
  * - `Config` schema defaults (mode=freeze, hotWindowTurns=4,
- *   indexMaxChars=200, strictGrounding=true) and validation errors;
+ *   indexMaxChars=200, strictGrounding=true, summary route overrides unset)
+ *   and validation errors;
  * - loading through a real Cordis context with the real dsh services;
- * - system prompt section (`<turn_index>` contract + strict grounding);
+ * - system prompt section (strict grounding only; the summary model writes
+ *   Tier-1 summaries so no `<turn_index>` contract reaches the main model);
  * - tool registration (only `open_library` and `get_turn_raw`);
  * - `ctx.compaction` service registration and backend replacement;
- * - configuration hot-update via `fiber.update` (new prompt budget, new compaction
+ * - configuration hot-update via `fiber.update` (new prompt/compaction
  *   options, same tools/projections, no duplicates);
  * - unload cleanup: compaction service removed, tools unregistered, prompt
  *   section retired, message projection removed, no residual listeners.
@@ -64,6 +66,8 @@ describe('plugin lifecycle: exports and Config schema', () => {
       indexMaxChars: 200,
       strictGrounding: true,
       maxSessions: 32,
+      turnSummaryProvider: undefined,
+      turnSummaryModel: undefined,
       librarySummaryProvider: undefined,
       librarySummaryModel: undefined,
       fallbackOutputEnabled: true,
@@ -74,18 +78,20 @@ describe('plugin lifecycle: exports and Config schema', () => {
     for (const value of Object.values(defaults)) expect(typeof (value as { get?: unknown }).get).toBe('function')
     // Every field carries schemastery's volatile meta so dsh-settings exposes it as a form.
     const dict = (ConfigSchema as unknown as { dict: Record<string, { meta: { volatile?: boolean } }> }).dict
-    for (const key of ['mode', 'hotWindowTurns', 'indexMaxChars', 'strictGrounding', 'maxSessions', 'librarySummaryProvider', 'librarySummaryModel', 'fallbackOutputEnabled', 'fallbackOutputMaxBytes', 'fallbackSpillDirectory']) {
+    for (const key of ['mode', 'hotWindowTurns', 'indexMaxChars', 'strictGrounding', 'maxSessions', 'turnSummaryProvider', 'turnSummaryModel', 'librarySummaryProvider', 'librarySummaryModel', 'fallbackOutputEnabled', 'fallbackOutputMaxBytes', 'fallbackSpillDirectory']) {
       expect(dict[key]?.meta.volatile, `${key} must be volatile`).toBe(true)
     }
   })
 
-  it('Config accepts both modes, custom numbers, and the library-summary route override', () => {
+  it('Config accepts both modes, custom numbers, and both summary route overrides', () => {
     const resolved = ConfigSchema({
       mode: 'rolling',
       hotWindowTurns: 2,
       indexMaxChars: 120,
       strictGrounding: false,
       maxSessions: 8,
+      turnSummaryProvider: 'turn-provider',
+      turnSummaryModel: 'turn-model',
       librarySummaryProvider: 'summary-provider',
       librarySummaryModel: 'summary-model',
       fallbackOutputEnabled: false,
@@ -98,6 +104,8 @@ describe('plugin lifecycle: exports and Config schema', () => {
       indexMaxChars: 120,
       strictGrounding: false,
       maxSessions: 8,
+      turnSummaryProvider: 'turn-provider',
+      turnSummaryModel: 'turn-model',
       librarySummaryProvider: 'summary-provider',
       librarySummaryModel: 'summary-model',
       fallbackOutputEnabled: false,
@@ -137,27 +145,26 @@ describe('plugin lifecycle: load with real dsh services', () => {
     const names = ctx.tools.getAll().map(tool => tool.name).sort()
     expect(names).toEqual(['get_turn_raw', 'open_library'])
 
-    // The system prompt section carries the <turn_index> contract and grounding rule.
+    // The system prompt carries only the grounding rule; the dedicated summary
+    // model writes Tier-1 summaries, so the main model gets no <turn_index> contract.
     const assembly = await ctx.systemPrompt.assemble({})
     const section = assembly.sections.find(item => item.name === PROMPT_SECTION_NAME)
     expect(section).toBeDefined()
-    expect(section?.text).toContain('<turn_index>...</turn_index>')
-    expect(section?.text).toContain('200 characters')
+    expect(section?.text).not.toContain('<turn_index>')
+    expect(section?.text).not.toContain('Turn Index Contract')
     expect(section?.text).toContain('Strict Grounding Rule')
     expect(section?.text).toContain('open_library')
     expect(section?.text).toContain('get_turn_raw')
     expect(section?.text).not.toContain('read_archived_output')
-    // The contract must be the final content of the turn.
-    expect(section?.text).toContain('final content of the turn')
   })
 
-  it('strictGrounding=false keeps the <turn_index> contract but drops the grounding rule', async () => {
+  it('strictGrounding=false leaves no plugin prompt text', async () => {
     const harness = await mountHarness(plugin, { strictGrounding: false, indexMaxChars: 90 }, { sessionId: 'lax-session' })
     harnesses.push(harness)
     const section = (await harness.ctx.systemPrompt.assemble({})).sections.find(item => item.name === PROMPT_SECTION_NAME)
     expect(section).toBeDefined()
-    expect(section?.text).toContain('<turn_index>...</turn_index>')
-    expect(section?.text).toContain('90 characters')
+    expect(section?.text).not.toContain('<turn_index>')
+    expect(section?.text).not.toContain('Turn Index Contract')
     expect(section?.text).not.toContain('Strict Grounding Rule')
     expect(section?.text).not.toContain('MUST NOT guess')
   })
@@ -227,17 +234,17 @@ describe('plugin lifecycle: optional Settings service integration', () => {
 })
 
 describe('plugin lifecycle: config hot-update via fiber.update', () => {
-  it('updates the prompt budget and compaction options in place without duplicating registrations', async () => {
+  it('updates prompt and compaction options in place without duplicating registrations', async () => {
     const harness = await mountHarness(plugin, { mode: 'freeze', hotWindowTurns: 4, indexMaxChars: 200 }, { sessionId: 'update-session' })
     harnesses.push(harness)
     const { ctx } = harness
 
-    await harness.updateConfig({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 64 })
+    await harness.updateConfig({ mode: 'rolling', hotWindowTurns: 2, indexMaxChars: 64, strictGrounding: false })
 
-    // Prompt section reflects the new budget.
+    // Prompt section reflects the updated grounding switch.
     const section = (await ctx.systemPrompt.assemble({})).sections.find(item => item.name === PROMPT_SECTION_NAME)
-    expect(section?.text).toContain('64 characters')
-    expect(section?.text).not.toContain('200 characters')
+    expect(section?.text).not.toContain('Strict Grounding Rule')
+    expect(section?.text).not.toContain('<turn_index>')
 
     // Compaction service was re-created with the new options.
     const compaction = ctx.get('compaction') as IndexContextCompactionEngine

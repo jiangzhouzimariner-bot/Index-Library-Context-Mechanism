@@ -1,6 +1,7 @@
 /**
  * Plugin configuration schema: window/memory knobs, the grounding switch,
- * maxSessions, and the Tier-2 library-summary model override.
+ * maxSessions, and the Tier-1 turn-summary / Tier-2 library-summary model
+ * overrides.
  *
  * Every field is a schemastery volatile field: at runtime the plugin receives
  * a stable `Volatile` reference per field and reads `.get()` at operation
@@ -33,13 +34,13 @@ export interface Config {
    */
   hotWindowTurns?: number
   /**
-   * Hard character limit for one immutable Tier-1 turn summary produced from
-   * `<turn_index>` and for the model-written Tier-2 library index line.
+   * Hard character limit for one immutable Tier-1 turn summary produced by the
+   * summary model and for the model-written Tier-2 library index line.
    */
   indexMaxChars?: number
   /**
    * Inject the strict anti-hallucination rule into the system prompt.
-   * Set to `false` to keep only the `<turn_index>` contract.
+   * Set to `false` to inject no plugin prompt section.
    */
   strictGrounding?: boolean
   /**
@@ -48,6 +49,17 @@ export interface Config {
    * would exceed the cap. Defaults to 32.
    */
   maxSessions?: number
+  /**
+   * Provider for the auxiliary model call that writes each immutable Tier-1
+   * turn summary from that turn's complete model input. Leave unset (or empty)
+   * to follow the session's current route.
+   */
+  turnSummaryProvider?: string
+  /**
+   * Model id for the auxiliary model call that writes each Tier-1 turn
+   * summary. Leave unset (or empty) to follow the session's current route.
+   */
+  turnSummaryModel?: string
   /**
    * Provider for the auxiliary model call that writes the Tier-2 library index
    * at pack time. Leave unset (or empty) to follow the session's current route.
@@ -84,6 +96,8 @@ export interface RuntimeConfig {
   indexMaxChars: Volatile<number>
   strictGrounding: Volatile<boolean>
   maxSessions: Volatile<number>
+  turnSummaryProvider: Volatile<string | undefined>
+  turnSummaryModel: Volatile<string | undefined>
   librarySummaryProvider: Volatile<string | undefined>
   librarySummaryModel: Volatile<string | undefined>
   fallbackOutputEnabled: Volatile<boolean>
@@ -117,7 +131,7 @@ export const Config: z<Config, RuntimeConfig> = z.object({
   strictGrounding: z
     .boolean()
     .default(true)
-    .description('Inject the strict anti-hallucination rule (read the cold ledger instead of guessing). Set false to keep only the <turn_index> contract.')
+    .description('Inject the strict anti-hallucination rule (read the cold ledger instead of guessing). Set false to inject no plugin prompt section.')
     .volatile(),
   maxSessions: z
     .number()
@@ -126,6 +140,14 @@ export const Config: z<Config, RuntimeConfig> = z.object({
     .step(1)
     .default(32)
     .description('Maximum number of session states kept in memory at once; the oldest session is evicted to disk when a new one would exceed the cap.')
+    .volatile(),
+  turnSummaryProvider: z
+    .string()
+    .description('Provider for the auxiliary call that writes each Tier-1 turn summary from that turn\'s complete model input. Leave empty to follow the session route.')
+    .volatile(),
+  turnSummaryModel: z
+    .string()
+    .description('Model id for the auxiliary call that writes each Tier-1 turn summary. Leave empty to follow the session route.')
     .volatile(),
   librarySummaryProvider: z
     .string()

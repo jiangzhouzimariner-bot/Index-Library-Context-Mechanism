@@ -103,7 +103,7 @@ export async function summarizeLibraryIndex(
     provider: input.provider,
     model: input.model,
     system: renderLibraryIndexSystemPrompt(input.maxChars),
-    userText: renderLibraryIndexUserPrompt(input),
+    messages: [{ role: 'user', content: [{ type: 'text', text: renderLibraryIndexUserPrompt(input) }] }],
     maxChars: input.maxChars,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })

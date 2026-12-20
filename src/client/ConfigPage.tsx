@@ -58,10 +58,14 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
   const resetStrictGrounding = useCallback((): void => { resetField('strictGrounding') }, [resetField])
   const editMaxSessions = useCallback((text: string): void => { edit('maxSessions', text) }, [edit])
   const resetMaxSessions = useCallback((): void => { resetField('maxSessions') }, [resetField])
-  const editSummaryProvider = useCallback((text: string): void => { edit('librarySummaryProvider', text) }, [edit])
-  const resetSummaryProvider = useCallback((): void => { resetField('librarySummaryProvider') }, [resetField])
-  const editSummaryModel = useCallback((text: string): void => { edit('librarySummaryModel', text) }, [edit])
-  const resetSummaryModel = useCallback((): void => { resetField('librarySummaryModel') }, [resetField])
+  const editSummaryProvider = useCallback((text: string): void => { edit('turnSummaryProvider', text) }, [edit])
+  const resetSummaryProvider = useCallback((): void => { resetField('turnSummaryProvider') }, [resetField])
+  const editSummaryModel = useCallback((text: string): void => { edit('turnSummaryModel', text) }, [edit])
+  const resetSummaryModel = useCallback((): void => { resetField('turnSummaryModel') }, [resetField])
+  const editLibrarySummaryProvider = useCallback((text: string): void => { edit('librarySummaryProvider', text) }, [edit])
+  const resetLibrarySummaryProvider = useCallback((): void => { resetField('librarySummaryProvider') }, [resetField])
+  const editLibrarySummaryModel = useCallback((text: string): void => { edit('librarySummaryModel', text) }, [edit])
+  const resetLibrarySummaryModel = useCallback((): void => { resetField('librarySummaryModel') }, [resetField])
   const toggleFallbackOutput = useCallback((next: boolean): void => {
     edit('fallbackOutputEnabled', next ? 'true' : 'false')
   }, [edit])
@@ -169,6 +173,34 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
         />
 
         <SettingsValueField
+          id="index-context-turn-summary-provider"
+          label="轮次摘要模型 · 提供方"
+          placeholder="跟随会话"
+          hint="每轮结束后写 Tier-1 轮次摘要（传入该轮完整模型上下文）使用的模型；留空跟随当前会话。"
+          overriddenLabel="已覆盖"
+          resetLabel="恢复"
+          invalidLabel="格式无效"
+          disabled={disabled}
+          {...state.turnSummaryProvider}
+          onEdit={editSummaryProvider}
+          onReset={resetSummaryProvider}
+        />
+
+        <SettingsValueField
+          id="index-context-turn-summary-model"
+          label="轮次摘要模型 · 模型"
+          placeholder="跟随会话"
+          hint="留空跟随当前会话。"
+          overriddenLabel="已覆盖"
+          resetLabel="恢复"
+          invalidLabel="格式无效"
+          disabled={disabled}
+          {...state.turnSummaryModel}
+          onEdit={editSummaryModel}
+          onReset={resetSummaryModel}
+        />
+
+        <SettingsValueField
           id="index-context-summary-provider"
           label="库索引摘要模型 · 提供方"
           placeholder="跟随会话"
@@ -178,8 +210,8 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
           invalidLabel="格式无效"
           disabled={disabled}
           {...state.librarySummaryProvider}
-          onEdit={editSummaryProvider}
-          onReset={resetSummaryProvider}
+          onEdit={editLibrarySummaryProvider}
+          onReset={resetLibrarySummaryProvider}
         />
 
         <SettingsValueField
@@ -192,8 +224,8 @@ export function ConfigPage(props: ConfigPageProps): ReactElement {
           invalidLabel="格式无效"
           disabled={disabled}
           {...state.librarySummaryModel}
-          onEdit={editSummaryModel}
-          onReset={resetSummaryModel}
+          onEdit={editLibrarySummaryModel}
+          onReset={resetLibrarySummaryModel}
         />
 
         <div className="ic-cfg-field">

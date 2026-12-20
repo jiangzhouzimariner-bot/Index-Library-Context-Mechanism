@@ -1,11 +1,11 @@
 # dsh-plugin-index-context
 
 面向 **DeepSeek Harness (dsh)** 的两级无损索引库插件 —— 用「不可变单轮摘要 + 二级库」这两级目录
-替代破坏性的整段 LLM 压缩。每轮离开热窗口后成为 **一级不可变单轮摘要（Tier-1）**，严格追加在上一批
-之后，前缀 KV Cache 稳定命中；撞线兜底时，早先的一级摘要结合磁盘上的 `recall_count` 压成 **一个
-二级库（Tier-2）**，被中断的开放轮次则把它的 Tier-1 摘要保留在常驻 checkpoint 里。所有原始轮次留在
-冷账本里零丢失，通过 `open_library` / `get_turn_raw` 两个瞬态检索工具按需回读；
-工具的大输出优先交给 DSH 原生截断、分页与 spill，只有非原生工具才走一层很薄的按需兜底。
+替代破坏性的整段 LLM 压缩。每轮离开热窗口后成为 **一级不可变单轮摘要（Tier-1）**，由独立的总结模型
+基于该轮完整模型上下文生成，严格追加在上一批之后，前缀 KV Cache 稳定命中；撞线兜底时，早先的一级摘要
+结合磁盘上的 `recall_count` 压成 **一个二级库（Tier-2）**，被中断的开放轮次则把它的 Tier-1 摘要保留在
+常驻 checkpoint 里。所有原始轮次留在冷账本里零丢失，通过 `open_library` / `get_turn_raw` 两个瞬态检索工具
+按需回读；工具的大输出优先交给 DSH 原生截断、分页与 spill，只有非原生工具才走一层很薄的按需兜底。
 
 `dsh plugin add` · Apache-2.0 · Cordis 插件 · GitHub topic `dsh-plugin`
 
@@ -211,7 +211,7 @@ For-DSH 原生优先策略全部在 `src/plugin` 适配层、配置、测试与�
 - **更长跨度（轻对话 1000 轮）：** 本插件 0 次撞线、248 批；累计输入 139.9M，等效计费 32.1M。传统 10 次压缩；累计输入 511.0M，等效计费 69.1M。本插件少 371.1M 累计输入、少 37.0M 等效计费。
 - **落盘读取集中在轮末：** 常规开发等效计费 522M（命中 99.60%）；极限等效计费 563M（命中 98.83%）。
 - **落盘读取已包含在工具/输出内：** 常规开发 6.86B / 命中 99.46% / 等效 720M（0 次撞线、23 批）；极限 5.11B / 命中 98.41% / 等效 583M（50 次撞线）。
-- **辅助模型调用：** 表按“辅助调用未计入累计输入”建模；DSH 插件写库索引/补写摘要的辅助调用为每次几百输入 token，未计入上述账单（传统压缩的 5k 摘要输出已计入模型输出）。真实 provider 的 tokenizer 与前缀缓存策略会让实际数字有所偏移。
+- **辅助模型调用：** 表按“辅助调用未计入累计输入”建模；DSH 插件每轮由独立总结模型写 Tier-1 摘要（传入该轮完整模型上下文前缀，同路由可复用前缀缓存，输出 ≤ `indexMaxChars`），撞线压库时另有一次很短的库索引辅助调用；这些均未计入上述账单（传统压缩的 5k 摘要输出已计入模型输出）。真实 provider 的 tokenizer 与前缀缓存策略会让实际数字有所偏移。
 
 ---
 
@@ -223,19 +223,21 @@ For-DSH 原生优先策略全部在 `src/plugin` 适配层、配置、测试与�
 
 ### 两级目录（严禁搞反）
 
-**说明：独立的逐轮总结模型机制目前尚未实现，因此轮次索引（Tier-1）由主模型在回复末尾通过 `<turn_index>` 自行总结生成。**
-
-- **一级 Tier-1 —— 不可变单轮摘要。** 每轮由主模型在回复末尾通过 `<turn_index>` 标签自写
+- **一级 Tier-1 —— 不可变单轮摘要。** 每轮由独立的总结模型写出（`purpose:
+  'index-context-turn-summary'`），主模型不再需要输出 `<turn_index>`；历史上已经带有
+  `<turn_index>` 的回复仍会被向后兼容地提取。总结模型收到的是**该轮完整模型可见上下文**：系统提示、
+  请求头里的完整工具定义、已有摘要 / checkpoint、热窗口全量轮次、该轮临时进入上下文的工具输出、
+  `open_library` / `get_turn_raw` 等回读结果；这些消息按主模型表面原样排列，只在末尾追加一段摘要指令，
+  因此前缀字节不变，同路由时可直接复用前缀缓存。常规情况下它在下一轮第一步（`agent/pre-step`）运行，
+  早于窗口轮换冻结与瞬态折叠；撞线压库前也会先把所有待定轮次逐个写出（每个历史轮次都按其各自结束时的
+  前缀重建，而不是套用当前轮上下文）。调用失败、无可用路由或无 LLM 服务时保留确定性兜底
   （缺失时走确定性兜底提取器；溢出时被恢复的未结束轮次，其兜底摘要末尾带
-  `(turn was interrupted before it finished)` 标记）。摘要的**第一个 token
-  由代码硬写**，不是模型写的：本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是
-  `[回读: Turn 3, Turn 12]`。缺少模型摘要的轮次（被中断、取消或截断）在仍处于热窗口期间只把
-  确定性兜底当占位：在下轮第一步或撞线压库把它冻结之前，先由一次辅助调用
-  （`index-context-turn-backfill`）基于有界的原始轮次摘录补写摘要并替换待定兜底（调用失败或无可用路由时
-  保留兜底）。代码硬写的回读锚点与中断标记在 `indexMaxChars` 预算内优先保持完整：回读轮次过多时
-  锚点会保留开头若干轮并以完整 `[...]` 收尾；预算足够时保留完整 `(turn was interrupted before it finished)`
-  标记，预算低于该固定开销（45 字符）时省略标记而不是把它截成半截；带模型 `<turn_index>` 的 partial
-  轮次也会补上中断标记。一旦进入常驻前缀，一级摘要**永不修改、不重排、不附加动态分值**。
+  `(turn was interrupted before it finished)` 标记）。摘要的**第一个 token 由代码硬写**，不是模型写的：
+  本轮通过 `get_turn_raw` 回读过历史轮次时，摘要开头是 `[回读: Turn 3, Turn 12]`。代码硬写的回读锚点
+  与中断标记在 `indexMaxChars` 预算内优先保持完整：回读轮次过多时锚点会保留开头若干轮并以完整
+  `[...]` 收尾；预算足够时保留完整 `(turn was interrupted before it finished)` 标记，预算低于该固定
+  开销（45 字符）时省略标记而不是把它截成半截；partial 轮次也会补上中断标记。一旦进入常驻前缀，
+  一级摘要**永不修改、不重排、不附加动态分值**。
 - **二级 Tier-2 —— 库（无上级目录）。** 一个带库索引的 Tier-1 区间编组：所有成员摘要原文无损保留，
   库的索引行在压库时由一次辅助模型调用基于成员摘要生成（失败时回退为按回读次数排序的确定性拼接）；
   成员未变的重复压库沿用已有库记录（包括模型写的库索引与 `packedAt`），不会重复调用模型或降级成兜底。
@@ -304,7 +306,8 @@ For-DSH 原生优先策略全部在 `src/plugin` 适配层、配置、测试与�
    预备压缩，
    但它的 Tier-1 摘要**保留常驻**在 checkpoint 的 `<immutable_turn_summaries>` 中（其兜底摘要带
    `(turn was interrupted before it finished)`），让重试后的请求能接着完成这一轮。采纳的轮次与
-   热窗口轮次里缺失的摘要会在压库冻结前逐个由一次辅助调用补写（调用失败则保留兜底）。没有开放轮次
+   热窗口轮次里的待定摘要会在压库冻结前逐个由总结模型基于各自的完整模型输入写出（调用失败则保留兜底）。
+   没有开放轮次
    （或会话空闲时执行 `/compact`）时，checkpoint 与以前一样只携带库区。
 3. **替换。** 已归档的整段表面前缀（所有旧 checkpoint 节点 + 已归档轮次的节点，包括被中断轮次的
    原文节点）被替换为**一个**合并后的 checkpoint，携带库区以及（若存在）常驻的被中断轮次摘要。
@@ -430,6 +433,8 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 | `indexMaxChars` | 整数 16–100000 | `200` | 单条不可变 Tier-1 摘要与 Tier-2 库索引行的硬字符上限 |
 | `strictGrounding` | 布尔 | `true` | 是否注入严格的「禁止脑补」接地规则 |
 | `maxSessions` | 整数 1–100000 | `32` | 内存中最多保留的会话状态数；超出时淘汰最老的会话并把其紧凑快照写入磁盘 |
+| `turnSummaryProvider` | 字符串 | 未设置 | 每轮写 Tier-1 轮次摘要的总结模型 provider；输入为该轮完整模型可见上下文（系统提示、工具定义、旧摘要、热轮全文、工具输出与回读结果），仅在末尾追加摘要指令。留空跟随会话当前路由的 provider（依次回退到最近一次路由请求、agent 选项）；与 `turnSummaryModel` 相互独立覆盖 |
+| `turnSummaryModel` | 字符串 | 未设置 | 同一次 Tier-1 轮次摘要调用所用的模型 id；留空跟随会话当前路由的模型（依次回退到最近一次路由请求、agent 选项）；与 `turnSummaryProvider` 相互独立覆盖 |
 | `librarySummaryProvider` | 字符串 | 未设置 | 压库时写入 Tier-2 库索引的那次辅助模型调用所用的 provider；留空跟随会话当前路由的 provider（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryModel` 相互独立覆盖 |
 | `librarySummaryModel` | 字符串 | 未设置 | 同一次 Tier-2 库索引调用所用的模型 id；留空跟随会话当前路由的模型（依次回退到最近一次路由请求、agent 选项）；与 `librarySummaryProvider` 相互独立覆盖 |
 | `fallbackOutputEnabled` | 布尔 | `true` | 是否启用**仅针对非原生工具**（自定义 / MCP）的薄输出兜底。DSH 内置 bash、read、web_fetch 等永远不受它影响；设为 `false` 时完全不拦截非原生结果 |
@@ -443,12 +448,12 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 ### 在 dsh 界面中配置
 
 在 dsh web/desktop 界面的 **设置 → 索引库**，或 **插件** 页进入 `dsh-plugin-index-context`，都可打开
-同一份配置表单。表单可编辑全部十个字段（`mode`、`hotWindowTurns`、`indexMaxChars`、`strictGrounding`、
-`maxSessions`、`librarySummaryProvider`、`librarySummaryModel`、`fallbackOutputEnabled`、
+同一份配置表单。表单可编辑全部十二个字段（`mode`、`hotWindowTurns`、`indexMaxChars`、`strictGrounding`、
+`maxSessions`、`turnSummaryProvider`、`turnSummaryModel`、`librarySummaryProvider`、`librarySummaryModel`、`fallbackOutputEnabled`、
 `fallbackOutputMaxBytes`、`fallbackSpillDirectory`），保存后写入 profile patch（Host settings 服务，
 命名空间 `index-context`）。只有点**保存**才会写入 —— 离开页面会丢弃未保存的修改；**重置**恢复
 继承值 / schema 默认值。Config 字段均为 volatile，保存后立即在运行中的插件上生效，无需重启会话或
-重新加载插件；系统提示文本、轮换预备压缩轮数（n）、摘要字数上限、库摘要模型与非原生兜底开关 / 阈值 /
+重新加载插件；系统提示文本、轮换预备压缩轮数（n）、摘要字数上限、轮次摘要模型、库摘要模型与非原生兜底开关 / 阈值 /
 目录都读取当前值。手工编辑 profile 的 `cordis.patch.yml` 仍然有效。
 
 ### 索引库视图
@@ -483,17 +488,16 @@ dsh plugin --profile web add link:D:\dsh-plugin-index-context
 
 ### 系统提示
 
-注入两段（`strictGrounding` 控制第一段）：
+注入一段（`strictGrounding` 控制）：
 
-1. **Strict Grounding Rule** —— 不得猜测被遗忘的代码、路径、参数、命令、错误或输出；改用常驻
-   库展开或 `get_turn_raw` 读取原文；记录不存在就直说「没有记录」，不许编造。For-DSH 的系统提示不再
-   提及任何不存在的归档读取工具。
-2. **Turn Index Contract** —— 每次回复的**最末尾**必须输出且仅输出一个
-   `<turn_index>…</turn_index>` 块（≤ `indexMaxChars` 字符），写明本轮主题、关键改动/结论，以及硬锚点
-   （文件路径、核心函数/类名、报错码、最终结论）。该块是这一轮离开热窗口后的 Tier-1 摘要。
+- **Strict Grounding Rule** —— 不得猜测被遗忘的代码、路径、参数、命令、错误或输出；改用常驻
+  库展开或 `get_turn_raw` 读取原文；记录不存在就直说「没有记录」，不许编造。For-DSH 的系统提示不再
+  提及任何不存在的归档读取工具。
 
-这些标签由插件自有的 message projection 从模型可见历史中隐藏，append-only 原日志不会被修改；
-插件挂载或重载时会扫描已有 assistant 消息并补写缺失的 strip 记录，历史轮次的标签同样被隐藏。
+轮次索引（Tier-1）由独立的总结模型写入，因此主模型的系统提示**不再包含** Turn Index Contract，也不需要
+在回复末尾输出 `<turn_index>`。历史上的 `<turn_index>` 标签仍由插件自有的 message projection 从模型可见
+历史中隐藏，append-only 原日志不会被修改；插件挂载或重载时会扫描已有 assistant 消息并补写缺失的 strip
+记录，历史轮次的标签同样被隐藏。
 
 ---
 
@@ -505,17 +509,17 @@ $DSH_HOME/plugins/index-context/                # 或 ~/.dsh/plugins/index-conte
 │   ├── .index/<archive_id>.json                # 仅旧版本兼容归档的元数据（新流程不再写入）
 │   └── <session-segment>/
 │       ├── <archive_id>.txt                    # 仅旧版本归档的工具输出（只读兼容展示）
-│       └── index-session.json                  # 引擎状态快照（摘要、待定/补写摘要、库、recall_count）
+│       └── index-session.json                  # 引擎状态快照（摘要、待定摘要、库、recall_count）
 └── spills/                                     # 仅在未挂载 DSH 原生 spillStore 时由非原生兜底写入
     └── <session-segment>/
         └── <安全化工具名>-<随机>.txt            # 完整非原生文本；普通 UTF-8 文件，原生 read 可直接读
 ```
 
-快照以 50 ms 去抖写入，并在撞线/手动压库、摘要补写成功后立即 await 写盘，卸载时也会 flush；
+快照以 50 ms 去抖写入，并在撞线/手动压库、总结模型写出待定摘要成功后立即 await 写盘，卸载时也会 flush；
 重新挂载或被淘汰后，`ensureState` 会先等待该会话的在途写入，再惰性恢复快照，并在恢复完成后
 才应用后续 `turn/end` 或压缩事件，因此重启既不会重复 ingest 同一轮，也不会丢回读计数或用空状态
 覆盖旧快照。快照为紧凑 JSON（不含冗余 `transcript` 与可重算的 `frozenTag`）；待定摘要与库的
-`source` 也会一并持久化，因此轮次冻结前的模型补写摘要、模型写的库索引在重载后仍保留。内存中最多
+`source` 也会一并持久化，因此轮次冻结前由总结模型写出的摘要、模型写的库索引在重载后仍保留。内存中最多
 保留 `maxSessions` 个会话状态，超出时淘汰最老的会话并先写盘；会话销毁（`session/disposed`）
 时也会等排队事件落定后写盘并释放其内存状态。同一会话文件的写入被串行化并使用唯一临时文件名；
 `readSessionSnapshot` 会等待在途写入，插件卸载时会等待所有排队写入完成。
@@ -549,11 +553,11 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 | `tests/overflow.test.ts` | 无 80% 主动压缩；撞线把早先轮次压成一个库（旧库同级合并）并保留被中断轮次的常驻摘要；中断/漏采轮次先入库；零丢失 |
 | `tests/transient.test.ts` | 只有 `open_library` / `get_turn_raw` 两个插件检索结果下一轮折叠；低于兜底阈值配置的巨型 `get_turn_raw` 仍按原生分页原样返回、不被 spill |
 | `tests/output-fallback.test.ts` | DSH 原生工具有界结果逐项原样进入会话并被模型看到，原生 spill 路径不被覆盖；真实 `read` 的 50 KiB 级原生封顶结果不被改写；与真实 `dsh-spill-local` + `dsh-spill-policy` 共存；非原生 / MCP 默认 64 KiB 阈值落盘、占位含路径与 UTF-8 安全首尾预览、完整文件逐字节一致、真实沙箱只读模式下原生 `read` 按 `offset` / `limit` 读回；`ctx.spillStore` 优先委托；写入失败 / 配置关闭回退原文 |
-| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、仅注册 `open_library` / `get_turn_raw`、极简工具 Schema 与新增兜底配置默认值 |
-| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验、live options、补写/库来源/快照加固；核心 `TRANSIENT_READ_TOOLS` 与 main 保持一致（含 legacy `read_archived_output` 条目，适配器不注册该工具） |
+| `tests/lifecycle.test.ts` | Cordis 挂载/卸载/热更新、无残留、快照持久化（会话销毁、串行写入）、仅注册 `open_library` / `get_turn_raw`、极简工具 Schema、轮次/库摘要模型与兜底配置默认值 |
+| `tests/engine.test.ts` | 账本不可变、`2n` 预备压缩节奏、rolling、库、选项校验、live options、摘要/库来源/快照加固；核心 `TRANSIENT_READ_TOOLS` 与 main 保持一致（含 legacy `read_archived_output` 条目，适配器不注册该工具） |
 | `tests/views.test.ts` | checkpoint 顺序（库在摘要之前）、无动态字段、标记转义、历史兼容归档元数据安全 |
-| `tests/summarizer.test.ts` | `<turn_index>` 提取、清洗后再截断、预算内 `[回读]` 锚点与中断标记、兜底/补写合成 |
-| `tests/turn-backfill.test.ts` | 缺失的一级摘要在下轮第一步与撞线压库前先补写；已冻结摘要不改写；失败保留兜底 |
+| `tests/summarizer.test.ts` | `<turn_index>` 提取、清洗后再截断、预算内 `[回读]` 锚点与中断标记、兜底/模型摘要合成 |
+| `tests/turn-summary.test.ts` | 独立总结模型收到该轮完整模型前缀（系统提示、工具定义、旧摘要/checkpoint、热轮全文、瞬态工具输出、回读结果）；下轮第一步与压库前写出摘要；历史轮按各自前缀重建；路由覆盖；已冻结摘要不改写；失败保留兜底 |
 | `tests/tools-and-index.test.ts` | `<turn_index>` 解析与投影隐藏；插件只有两个模型工具、无归档读取器；`get_turn_raw` 参数与未找到路径；无会话的独立调用不触发兜底 |
 | `tests/library-summary.test.ts` | 模型写库索引、路由覆盖与失败兜底；成员未变的重复压库不重复调用模型；`compaction/summary` 记录真实路由 |
 | `tests/plugin-fixes.test.ts` | 替换事件过滤、溢出后 partial 轮次补全、淘汰/重载恢复、压缩前恢复与落盘、局部区域压缩、配置上界、历史投影补写 |
@@ -563,9 +567,9 @@ CI（`.github/workflows/ci.yml`）在 Node 22 与 24 上跑类型检查、全量
 - `src/core/` 是纯 TypeScript：不 import Cordis，也不 import 任何 dsh 运行时。可独立单测，
   可移植到别的 Harness。
 - `src/plugin/` 是 Cordis 适配层：`name`、`inject`、`Config`、`apply(ctx)`。它在自己的 fiber 上
-  实现 `ctx.compaction`（因此卸载即移除该服务），通过 `ctx.effect` 注册工具与系统提示段，用插件自有
-  message projection 隐藏 `<turn_index>`，并拦截 `tools/post-execute`、`agent/pre-step`、
-  `agent/request-error`、`session/event` 与 `session/disposed`。
+  实现 `ctx.compaction`（因此卸载即移除该服务），通过 `ctx.effect` 注册工具与系统提示段，用独立总结
+  模型写 Tier-1 摘要（完整模型前缀 + 末尾指令），用插件自有 message projection 隐藏历史 `<turn_index>`，
+  并拦截 `tools/post-execute`、`agent/pre-step`、`agent/request-error`、`session/event` 与 `session/disposed`。
 - 表面折叠使用官方「影子价格」协议：`compaction/prune`（带 `shadowedRange` / `shadowedSeqs` /
   `shadowedTokenCount`）紧接一个带 `surfaceOp: { op: 'replace', … }` 与 `sourceEventSeqs` 的替换
   事件，因此 `ctx.tokenMeter` 的重放保持精确。

@@ -21,6 +21,8 @@ export interface IndexContextSettings {
   indexMaxChars?: number
   strictGrounding?: boolean
   maxSessions?: number
+  turnSummaryProvider?: string
+  turnSummaryModel?: string
   librarySummaryProvider?: string
   librarySummaryModel?: string
   fallbackOutputEnabled?: boolean
@@ -35,6 +37,8 @@ export interface IndexContextFormState extends SettingsFormShell {
   indexMaxChars: SettingsFieldState
   strictGrounding: SettingsFieldState
   maxSessions: SettingsFieldState
+  turnSummaryProvider: SettingsFieldState
+  turnSummaryModel: SettingsFieldState
   librarySummaryProvider: SettingsFieldState
   librarySummaryModel: SettingsFieldState
   fallbackOutputEnabled: SettingsFieldState
@@ -109,6 +113,8 @@ export class IndexContextFormController {
       integerField('indexMaxChars', 16, 100000),
       STRICT_GROUNDING_FIELD,
       integerField('maxSessions', 1, 100000),
+      settingsTextField('turnSummaryProvider'),
+      settingsTextField('turnSummaryModel'),
       settingsTextField('librarySummaryProvider'),
       settingsTextField('librarySummaryModel'),
       FALLBACK_OUTPUT_ENABLED_FIELD,
@@ -127,6 +133,8 @@ export class IndexContextFormController {
       indexMaxChars: this.form.field('indexMaxChars'),
       strictGrounding: this.form.field('strictGrounding'),
       maxSessions: this.form.field('maxSessions'),
+      turnSummaryProvider: this.form.field('turnSummaryProvider'),
+      turnSummaryModel: this.form.field('turnSummaryModel'),
       librarySummaryProvider: this.form.field('librarySummaryProvider'),
       librarySummaryModel: this.form.field('librarySummaryModel'),
       fallbackOutputEnabled: this.form.field('fallbackOutputEnabled'),

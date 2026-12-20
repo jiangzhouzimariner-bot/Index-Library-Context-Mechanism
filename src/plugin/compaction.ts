@@ -50,7 +50,7 @@ import type { LibraryRecord, RawTurnRecord, ResolvedIndexContextOptions } from '
 import { summarizeLibraryIndex } from './library-summary.js'
 import type { LibrarySummaryMember } from './library-summary.js'
 import { PACK_RECORD_TYPE } from './projection.js'
-import { summarizeTurnBackfill } from './turn-backfill.js'
+import { collectTurnModelContext, summarizeTurnIndex } from './turn-summary.js'
 
 /**
  * Project dsh `SessionEvent`s onto the pure reducer's normalized facts.
@@ -177,10 +177,22 @@ function hasContent(record: RawTurnRecord): boolean {
     || record.toolResults.length > 0
 }
 
-/** Configured provider/model override for the model-written Tier-2 library index; empty fields follow the session route. */
-export interface LibrarySummaryRoute {
+/** Configured provider/model override for one auxiliary summary call; empty fields follow the session route. */
+export interface SummaryRouteOverride {
   readonly provider?: string | undefined
   readonly model?: string | undefined
+}
+
+/** Configured route override for the Tier-2 library index; empty fields follow the session route. */
+export type LibrarySummaryRoute = SummaryRouteOverride
+
+/** Configured route override for Tier-1 turn summaries; empty fields follow the session route. */
+export type TurnSummaryRoute = SummaryRouteOverride
+
+/** Route overrides for both auxiliary summary kinds. */
+export interface SummaryRoutes {
+  readonly library?: LibrarySummaryRoute
+  readonly turn?: TurnSummaryRoute
 }
 
 /** Adapter hooks injected by the plugin: restore lazy state and persist snapshots after mutations. */
@@ -212,7 +224,7 @@ function firstNonEmpty(...candidates: (string | undefined)[]): string | undefine
 export class IndexContextCompactionEngine extends CompactionEngine {
   private engine: IndexContextEngine
   private options: ResolvedIndexContextOptions
-  private readonly summaryRoute: () => LibrarySummaryRoute
+  private readonly summaryRoutes: () => SummaryRoutes
   /** Archived turns per session that are not yet projected into a surface checkpoint. */
   private readonly pendingArchived = new Map<string, Set<number>>()
 
@@ -220,13 +232,13 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     ctx: Context,
     engine: IndexContextEngine,
     options: ResolvedIndexContextOptions,
-    summaryRoute: () => LibrarySummaryRoute = () => ({}),
+    summaryRoutes: () => SummaryRoutes = () => ({}),
     hooks: CompactionHooks = {},
   ) {
     super(ctx)
     this.engine = engine
     this.options = options
-    this.summaryRoute = summaryRoute
+    this.summaryRoutes = summaryRoutes
     this.hooks = hooks
   }
 
@@ -382,9 +394,9 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const openTurn = findOpenTurnInSession(session)
     const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
     if (adopted.length > 0) this.markPending(sessionId, adopted)
-    // Backfill any missing Tier-1 summaries (interrupted/cut-off turns,
-    // including the adopted open turn) before the pack freezes them.
-    await this.backfillMissingSummaries(session, agent.options, signal)
+    // Write every pending Tier-1 summary (interrupted/cut-off turns, including
+    // the adopted open turn) before the pack freezes them.
+    await this.summarizePendingTurns(session, agent.options, signal)
     signal.throwIfAborted()
     const keepResident = openTurn === null ? [] : [openTurn]
     // Ask the routed model for the Tier-2 library index first; a failed or
@@ -430,8 +442,8 @@ export class IndexContextCompactionEngine extends CompactionEngine {
           const openTurn = findOpenTurnInSession(session)
           const adopted = this.adoptMissingTurns(session, { includeOpenTurn: true })
           if (adopted.length > 0) this.markPending(sessionId, adopted)
-          // Backfill any missing Tier-1 summaries before the pack freezes them.
-          await this.backfillMissingSummaries(session, agent.options, operationSignal)
+          // Write every pending Tier-1 summary before the pack freezes them.
+          await this.summarizePendingTurns(session, agent.options, operationSignal)
           operationSignal.throwIfAborted()
           const keepResident = openTurn === null ? [] : [openTurn]
           // Ask the routed model for the Tier-2 library index first; a failed or
@@ -497,18 +509,21 @@ export class IndexContextCompactionEngine extends CompactionEngine {
   }
 
   /**
-   * Backfill missing Tier-1 summaries for hot-window turns whose summary is
-   * still the deterministic fallback (the turn ended or was adopted without a
-   * model-authored `<turn_index>`). Runs before the window rotation can freeze
-   * them and before a collision pack; frozen summaries are never rewritten.
-   * A failed or unavailable call leaves the deterministic fallback in place.
+   * Write Tier-1 summaries for every pending turn still holding the
+   * deterministic fallback placeholder. Runs before the window rotation can
+   * freeze them and before a collision pack; frozen summaries are never
+   * rewritten. Each call gives the summary model that turn's complete
+   * model-visible input reconstructed from the append-only log (system prompt,
+   * request tool declarations, existing summaries, hot-window turns, transient
+   * tool outputs, recall results). A failed or unavailable call leaves the
+   * deterministic fallback in place.
    *
    * @param session - owning session.
    * @param route - agent-side provider/model fallback when the log has no route yet.
    * @param signal - optional cancellation signal; aborts propagate.
    * @returns the number of pending summaries replaced by model text.
    */
-  async backfillMissingSummaries(
+  async summarizePendingTurns(
     session: Session,
     route: { readonly provider?: string | undefined; readonly model?: string | undefined } = {},
     signal?: AbortSignal,
@@ -518,19 +533,26 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     await this.ensureState(session)
     const turns = this.engine.fallbackPendingTurns(sessionId)
     if (turns.length === 0) return 0
+    const override = this.summaryRoutes().turn
     const header = session.requestHeader()?.config
-    const provider = firstNonEmpty(header?.provider, route.provider)
-    const model = firstNonEmpty(header?.model, route.model)
+    const provider = firstNonEmpty(override?.provider, header?.provider, route.provider)
+    const model = firstNonEmpty(override?.model, header?.model, route.model)
     if (provider === undefined || model === undefined) return 0
     let replaced = 0
     for (const turn of turns) {
       signal?.throwIfAborted()
       try {
-        const text = await summarizeTurnBackfill(this.ctx, {
+        const context = collectTurnModelContext(session, turn.turnId, this.ctx.sessions.messageProjections)
+        if (context.messages.length === 0) continue
+        signal?.throwIfAborted()
+        const text = await summarizeTurnIndex(this.ctx, {
           sessionId: session.id,
           provider,
           model,
           turn,
+          messages: context.messages,
+          ...context.tools === undefined ? {} : { tools: context.tools },
+          ...context.toolHistory === undefined ? {} : { toolHistory: context.toolHistory },
           maxChars: this.engine.indexMaxChars,
           ...signal === undefined ? {} : { signal },
         })
@@ -540,7 +562,7 @@ export class IndexContextCompactionEngine extends CompactionEngine {
         }
       } catch (error: unknown) {
         if (signal?.aborted === true) throw error
-        this.warn(`index-context: turn summary backfill failed for turn ${turn.turnId}: ${String(error)}`)
+        this.warn(`index-context: turn summary failed for turn ${turn.turnId}: ${String(error)}`)
       }
     }
     if (replaced > 0) await this.persist(sessionId)
@@ -584,10 +606,10 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     // Configured override first; then the last routed request records the
     // session's live route, and the agent's options are the fallback when the
     // log carries no request header yet.
-    const override = this.summaryRoute()
+    const override = this.summaryRoutes().library
     const route = session.requestHeader()?.config
-    const provider = firstNonEmpty(override.provider, route?.provider, agent.options.provider)
-    const model = firstNonEmpty(override.model, route?.model, agent.options.model)
+    const provider = firstNonEmpty(override?.provider, route?.provider, agent.options.provider)
+    const model = firstNonEmpty(override?.model, route?.model, agent.options.model)
     if (provider === undefined || model === undefined) return {}
     try {
       const name = await summarizeLibraryIndex(this.ctx, {
@@ -644,9 +666,9 @@ export class IndexContextCompactionEngine extends CompactionEngine {
     const owner = findOpenTurnInSession(session)
     if (owner === null) throw new Error('compactRegion: no open turn — automatic compaction events must be enclosed in a turn')
     // Make sure every covered turn is in the cold ledger and gets its model
-    // backfill before its summary is frozen into this checkpoint.
+    // summary written before it is frozen into this checkpoint.
     this.adoptMissingTurns(session, { includeOpenTurn: true })
-    await this.backfillMissingSummaries(session, agent.options, signal)
+    await this.summarizePendingTurns(session, agent.options, signal)
     signal?.throwIfAborted()
     const turnCache = new Map<number, number | undefined>()
     const covered = new Set<number>()
