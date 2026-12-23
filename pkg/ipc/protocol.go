@@ -607,7 +607,9 @@ func (p InvokeParams) PresetBundleConfig(pluginName string) json.RawMessage {
 
 // PromptFootprint reports generic static-envelope byte/char/estimated-token sizes
 // observed by the kernel for a session (system prompt and tool schemas).
-// The kernel never interprets plugin-internal context segments.
+// The kernel never interprets plugin-internal context segments. Hosts may
+// additionally populate SystemPrompt and Tools with the exact frozen text/JSON so
+// context plugins can pass the full model-visible prefix to helper models.
 type PromptFootprint struct {
 	SystemPromptChars     int `json:"system_prompt_chars,omitempty"`
 	SystemPromptBytes     int `json:"system_prompt_bytes,omitempty"`
@@ -618,6 +620,10 @@ type PromptFootprint struct {
 	ToolCount             int `json:"tool_count,omitempty"`
 	LastPromptTokens      int `json:"last_prompt_tokens,omitempty"`
 	LastCachedTokens      int `json:"last_cached_tokens,omitempty"`
+	// SystemPrompt optionally carries the exact frozen system prompt text.
+	SystemPrompt string `json:"system_prompt,omitempty"`
+	// Tools optionally carries the exact frozen tool definitions JSON array.
+	Tools json.RawMessage `json:"tools,omitempty"`
 }
 
 // ModelSecret hands one provider credential to the kernel-managed encrypted secret table.
@@ -683,6 +689,9 @@ type ContextConfigOverride struct {
 	WindowMode         *string `json:"window_mode,omitempty"`
 	MaxRecentTurns     *int    `json:"max_recent_turns,omitempty"`
 	MaxContextChars    *int    `json:"max_context_chars,omitempty"`
+	// SummaryModel optionally selects a dedicated model alias for helper-model
+	// summarization/compaction; empty keeps the session's active model.
+	SummaryModel *string `json:"summary_model,omitempty"`
 }
 
 // ShutdownResult is the acknowledgement payload returned by the "shutdown" lifecycle method.

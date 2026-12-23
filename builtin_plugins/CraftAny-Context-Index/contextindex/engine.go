@@ -42,6 +42,7 @@ const (
 	maxSummaryTargetChars = 8000
 	minKeepRecentTurns    = 1
 	maxKeepRecentTurns    = 500
+	maxSummaryModelLen    = 200
 
 	// Tool output bounds for model-facing index inspection tools.
 	maxToolOutputBytes         = 32 * 1024
@@ -70,6 +71,7 @@ type configSnapshot struct {
 	SummaryTargetChars int    `json:"summary_target_chars"`
 	KeepRecentTurns    int    `json:"keep_recent_turns"`
 	WindowMode         string `json:"window_mode"`
+	SummaryModel       string `json:"summary_model,omitempty"`
 }
 
 type runtimeConfig struct {
@@ -77,6 +79,7 @@ type runtimeConfig struct {
 	summaryTargetChars int
 	keepRecentTurns    int
 	windowMode         string
+	summaryModel       string
 }
 
 func newRuntimeConfig() *runtimeConfig {
@@ -94,6 +97,7 @@ func (c *runtimeConfig) snapshot() configSnapshot {
 		SummaryTargetChars: c.summaryTargetChars,
 		KeepRecentTurns:    c.keepRecentTurns,
 		WindowMode:         c.windowMode,
+		SummaryModel:       c.summaryModel,
 	}
 }
 
@@ -101,6 +105,11 @@ type configUpdatePayload struct {
 	SummaryTargetChars *int    `json:"summary_target_chars,omitempty"`
 	KeepRecentTurns    *int    `json:"keep_recent_turns,omitempty"`
 	WindowMode         *string `json:"window_mode,omitempty"`
+	SummaryModel       *string `json:"summary_model,omitempty"`
+}
+
+func normalizeSummaryModel(raw string) string {
+	return strings.TrimSpace(raw)
 }
 
 func validateIndexConfigUpdate(upd configUpdatePayload) (string, error) {
@@ -111,6 +120,13 @@ func validateIndexConfigUpdate(upd configUpdatePayload) (string, error) {
 	if upd.KeepRecentTurns != nil && (*upd.KeepRecentTurns < minKeepRecentTurns || *upd.KeepRecentTurns > maxKeepRecentTurns) {
 		return "", fmt.Errorf("keep_recent_turns must be between %d and %d (got %d)",
 			minKeepRecentTurns, maxKeepRecentTurns, *upd.KeepRecentTurns)
+	}
+	if upd.SummaryModel != nil {
+		model := normalizeSummaryModel(*upd.SummaryModel)
+		if utf8.RuneCountInString(model) > maxSummaryModelLen {
+			return "", fmt.Errorf("summary_model must be at most %d characters (got %d)",
+				maxSummaryModelLen, utf8.RuneCountInString(model))
+		}
 	}
 	var normMode string
 	if upd.WindowMode != nil {
@@ -145,10 +161,14 @@ func (c *runtimeConfig) applyUpdate(raw json.RawMessage) (configSnapshot, error)
 	if upd.WindowMode != nil {
 		c.windowMode = normMode
 	}
+	if upd.SummaryModel != nil {
+		c.summaryModel = normalizeSummaryModel(*upd.SummaryModel)
+	}
 	return configSnapshot{
 		SummaryTargetChars: c.summaryTargetChars,
 		KeepRecentTurns:    c.keepRecentTurns,
 		WindowMode:         c.windowMode,
+		SummaryModel:       c.summaryModel,
 	}, nil
 }
 
@@ -186,12 +206,16 @@ func (e *Engine) effectiveConfigForSession(override *ipc.ContextConfigOverride, 
 		if upd.WindowMode != nil {
 			cfgSnap.WindowMode = mode
 		}
+		if upd.SummaryModel != nil {
+			cfgSnap.SummaryModel = normalizeSummaryModel(*upd.SummaryModel)
+		}
 	}
 	if override != nil {
 		upd := configUpdatePayload{
 			SummaryTargetChars: override.SummaryTargetChars,
 			KeepRecentTurns:    override.KeepRecentTurns,
 			WindowMode:         override.WindowMode,
+			SummaryModel:       override.SummaryModel,
 		}
 		mode, err := validateIndexConfigUpdate(upd)
 		if err != nil {
@@ -205,6 +229,9 @@ func (e *Engine) effectiveConfigForSession(override *ipc.ContextConfigOverride, 
 		}
 		if upd.WindowMode != nil {
 			cfgSnap.WindowMode = mode
+		}
+		if upd.SummaryModel != nil {
+			cfgSnap.SummaryModel = normalizeSummaryModel(*upd.SummaryModel)
 		}
 	}
 	return cfgSnap, nil
@@ -226,6 +253,12 @@ type overflowPayload struct {
 	ContextID     string                     `json:"context_id"`
 	CurrentBytes  int                        `json:"current_bytes"`
 	LimitBytes    int                        `json:"limit_bytes"`
+	ContextConfig *ipc.ContextConfigOverride `json:"context_config,omitempty"`
+}
+
+type compactPayload struct {
+	ContextID     string                     `json:"context_id"`
+	SessionID     string                     `json:"session_id,omitempty"`
 	ContextConfig *ipc.ContextConfigOverride `json:"context_config,omitempty"`
 }
 
@@ -528,13 +561,14 @@ func (e *Engine) Manifest() ipc.ManifestResult {
 	})
 
 	return ipc.ManifestResult{
-		Name:         PluginName,
-		Version:      PluginVersion,
-		Description:  "以无损索引库保存历史摘要与原文，按需回读核对，兼顾上下文长度与缓存命中。",
-		Roles:        []string{ipc.RoleContext, ipc.RoleTools},
-		ContextModes: []string{"index"},
-		UISchema:     uiSchema,
-		Tools:        permanentIndexTools(),
+		Name:                PluginName,
+		Version:             PluginVersion,
+		Description:         "以无损索引库保存历史摘要与原文，按需回读核对，兼顾上下文长度与缓存命中。",
+		Roles:               []string{ipc.RoleContext, ipc.RoleTools},
+		ContextModes:        []string{"index"},
+		ContextCapabilities: []string{"compact"},
+		UISchema:            uiSchema,
+		Tools:               permanentIndexTools(),
 	}
 }
 
@@ -603,7 +637,39 @@ func permanentIndexTools() []ipc.ToolSpec {
 	}
 }
 
-func effectiveProxyModel(params ipc.InvokeParams) string {
+func summaryModelFromParams(params ipc.InvokeParams) string {
+	if raw := params.PresetBundleConfig(PluginName); len(raw) > 0 {
+		var upd configUpdatePayload
+		if json.Unmarshal(raw, &upd) == nil && upd.SummaryModel != nil {
+			return normalizeSummaryModel(*upd.SummaryModel)
+		}
+	}
+	if len(params.Payload) > 0 && string(params.Payload) != "null" {
+		var p struct {
+			ContextConfig *ipc.ContextConfigOverride `json:"context_config"`
+		}
+		if json.Unmarshal(params.Payload, &p) == nil && p.ContextConfig != nil && p.ContextConfig.SummaryModel != nil {
+			return normalizeSummaryModel(*p.ContextConfig.SummaryModel)
+		}
+	}
+	return ""
+}
+
+func (e *Engine) effectiveProxyModel(params ipc.InvokeParams) string {
+	// Dedicated helper-model selection takes precedence over the session's
+	// active/subagent model. The proxy resolves the alias to its provider.
+	if model := summaryModelFromParams(params); model != "" {
+		return model
+	}
+	bundleRaw := params.PresetBundleConfig(PluginName)
+	sessionScoped := len(bundleRaw) > 0 ||
+		strings.TrimSpace(params.SessionPresetID) != "" ||
+		(len(params.BoundPreset) > 0 && strings.TrimSpace(string(params.BoundPreset)) != "null")
+	if !sessionScoped && e != nil && e.cfg != nil {
+		if model := normalizeSummaryModel(e.cfg.snapshot().SummaryModel); model != "" {
+			return model
+		}
+	}
 	cid := strings.TrimSpace(params.ContextID)
 	if cid == "" && len(params.Payload) > 0 {
 		var p struct {
@@ -646,7 +712,7 @@ func (e *Engine) Invoke(ctx context.Context, params ipc.InvokeParams) ipc.Invoke
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if model := effectiveProxyModel(params); model != "" {
+	if model := e.effectiveProxyModel(params); model != "" {
 		ctx = withProxyModel(ctx, model)
 	}
 	switch params.Action {
@@ -666,6 +732,9 @@ func (e *Engine) Invoke(ctx context.Context, params ipc.InvokeParams) ipc.Invoke
 
 	case ipc.ActionContextOverflow:
 		return e.handleOverflow(ctx, params)
+
+	case ipc.ActionContextCompact, "compact_context":
+		return e.handleCompact(ctx, params)
 
 	case ipc.ActionContextDelete, ipc.ActionSessionDelete:
 		return e.handleDelete(params)
@@ -869,6 +938,7 @@ func (e *Engine) handleCommit(ctx context.Context, params ipc.InvokeParams) ipc.
 	se.opMu.Lock()
 	defer se.opMu.Unlock()
 	st := se.store
+	rememberPromptEnvelopeLocked(st, params)
 
 	dirtyTurns := make(map[int]struct{})
 	var turnsToSummarize []int
@@ -967,7 +1037,10 @@ func (e *Engine) handleCommit(ctx context.Context, params ipc.InvokeParams) ipc.
 			continue
 		}
 		recalls := recallSnapshotByTurn[tid]
-		sumText, degraded := e.proxy.summarizeTurn(summaryCtx, cid, tr, cfgSnap.SummaryTargetChars, recalls)
+		sumText, degraded := e.proxy.summarizeTurnWithContext(
+			summaryCtx, cid, tr, cfgSnap.SummaryTargetChars, recalls,
+			buildTurnSummaryContextLocked(st, tid, params),
+		)
 		if err := st.saveImmutableSummary(&turnSummaryRecord{
 			TurnID:        tid,
 			RecalledTurns: dedupSortInts(recalls),
@@ -984,7 +1057,7 @@ func (e *Engine) handleCommit(ctx context.Context, params ipc.InvokeParams) ipc.
 	}
 
 	if len(turnsToSummarize) > 0 || len(cp.Messages) > 0 {
-		if err := e.applyWindowPolicyLocked(summaryCtx, cid, st, cfgSnap); err != nil {
+		if err := e.applyWindowPolicyLocked(summaryCtx, cid, st, cfgSnap, params); err != nil {
 			return ipc.InvokeResult{Output: err.Error(), IsError: true}
 		}
 	}
@@ -995,7 +1068,7 @@ func (e *Engine) handleCommit(ctx context.Context, params ipc.InvokeParams) ipc.
 	return ipc.InvokeResult{Output: `{"ok":true}`}
 }
 
-func (e *Engine) ensureSummaryLocked(ctx context.Context, cid string, st *sessionStore, turnID, targetChars int) error {
+func (e *Engine) ensureSummaryLocked(ctx context.Context, cid string, st *sessionStore, turnID, targetChars int, params ipc.InvokeParams) error {
 	if st.summaries[turnID] != nil {
 		return nil
 	}
@@ -1007,7 +1080,10 @@ func (e *Engine) ensureSummaryLocked(ctx context.Context, cid string, st *sessio
 	if turnID == st.state.CurrentTurnID {
 		recalls = append([]int(nil), st.state.RecalledInCurrent...)
 	}
-	sumText, degraded := e.proxy.summarizeTurn(ctx, cid, tr, targetChars, recalls)
+	sumText, degraded := e.proxy.summarizeTurnWithContext(
+		ctx, cid, tr, targetChars, recalls,
+		buildTurnSummaryContextLocked(st, turnID, params),
+	)
 	if err := st.saveImmutableSummary(&turnSummaryRecord{
 		TurnID:        turnID,
 		RecalledTurns: dedupSortInts(recalls),
@@ -1043,11 +1119,12 @@ func (e *Engine) handleAssemble(ctx context.Context, params ipc.InvokeParams) ip
 	se.opMu.Lock()
 	defer se.opMu.Unlock()
 	st := se.store
+	rememberPromptEnvelopeLocked(st, params)
 
 	summaryCtx, cancelSummary := withSummaryBudget(ctx)
 	defer cancelSummary()
 	beforeState, _ := json.Marshal(st.state)
-	if err := e.applyWindowPolicyLocked(summaryCtx, cid, st, cfgSnap); err != nil {
+	if err := e.applyWindowPolicyLocked(summaryCtx, cid, st, cfgSnap, params); err != nil {
 		return ipc.InvokeResult{Output: err.Error(), IsError: true}
 	}
 	assembled := buildAssembledMessagesLocked(st)
@@ -1060,7 +1137,7 @@ func (e *Engine) handleAssemble(ctx context.Context, params ipc.InvokeParams) ip
 	return encodeAssembleResult(assembled, st.state.PrefixEpoch)
 }
 
-func (e *Engine) applyWindowPolicyLocked(ctx context.Context, cid string, st *sessionStore, cfg configSnapshot) error {
+func (e *Engine) applyWindowPolicyLocked(ctx context.Context, cid string, st *sessionStore, cfg configSnapshot, params ipc.InvokeParams) error {
 	turnIDs := st.sortedTurnIDs()
 	if len(turnIDs) == 0 {
 		if cfg.WindowMode == WindowModeRolling && st.state.LastAssembledMode != WindowModeRolling {
@@ -1091,7 +1168,7 @@ func (e *Engine) applyWindowPolicyLocked(ctx context.Context, cid string, st *se
 		}
 		for len(rawCompleted) > maxCompletedRaw {
 			foldID := rawCompleted[0]
-			if err := e.ensureSummaryLocked(ctx, cid, st, foldID, cfg.SummaryTargetChars); err != nil {
+			if err := e.ensureSummaryLocked(ctx, cid, st, foldID, cfg.SummaryTargetChars, params); err != nil {
 				return err
 			}
 			st.state.IndexedUptoTurn = foldID
@@ -1117,7 +1194,7 @@ func (e *Engine) applyWindowPolicyLocked(ctx context.Context, cid string, st *se
 		batch := rawCompleted[:n]
 		// Persist every summary in the batch before advancing any watermark past it.
 		for _, foldID := range batch {
-			if err := e.ensureSummaryLocked(ctx, cid, st, foldID, cfg.SummaryTargetChars); err != nil {
+			if err := e.ensureSummaryLocked(ctx, cid, st, foldID, cfg.SummaryTargetChars, params); err != nil {
 				return err
 			}
 		}
@@ -1179,6 +1256,7 @@ func (e *Engine) handleOverflow(ctx context.Context, params ipc.InvokeParams) ip
 	se.opMu.Lock()
 	defer se.opMu.Unlock()
 	st := se.store
+	rememberPromptEnvelopeLocked(st, params)
 	summaryCtx, cancelSummary := withSummaryBudget(ctx)
 	defer cancelSummary()
 
@@ -1188,7 +1266,7 @@ func (e *Engine) handleOverflow(ctx context.Context, params ipc.InvokeParams) ip
 		var scattered []*turnSummaryRecord
 		for tid := st.state.LibraryUptoTurn + 1; tid <= st.state.IndexedUptoTurn; tid++ {
 			if st.summaries[tid] == nil {
-				if err := e.ensureSummaryLocked(summaryCtx, cid, st, tid, cfgSnap.SummaryTargetChars); err != nil {
+				if err := e.ensureSummaryLocked(summaryCtx, cid, st, tid, cfgSnap.SummaryTargetChars, params); err != nil {
 					return ipc.InvokeResult{Output: err.Error(), IsError: true}
 				}
 			}
@@ -1228,7 +1306,7 @@ func (e *Engine) handleOverflow(ctx context.Context, params ipc.InvokeParams) ip
 		if tr == nil || !tr.Completed {
 			continue
 		}
-		if err := e.ensureSummaryLocked(summaryCtx, cid, st, tid, cfgSnap.SummaryTargetChars); err != nil {
+		if err := e.ensureSummaryLocked(summaryCtx, cid, st, tid, cfgSnap.SummaryTargetChars, params); err != nil {
 			return ipc.InvokeResult{Output: err.Error(), IsError: true}
 		}
 		if tid > newIndexed {
@@ -1275,7 +1353,10 @@ func (e *Engine) handleOverflow(ctx context.Context, params ipc.InvokeParams) ip
 		if maxSumRunes < 80 {
 			maxSumRunes = 80
 		}
-		interSum, _ := e.proxy.summarizeInterruptedTurn(summaryCtx, cid, curTurn, maxSumRunes)
+		interSum, _ := e.proxy.summarizeInterruptedTurnWithContext(
+			summaryCtx, cid, curTurn, maxSumRunes,
+			buildTurnSummaryContextLocked(st, curTurn.TurnID, params),
+		)
 		oldArchiveEnd, oldSummary := curTurn.InterruptedArchiveEnd, curTurn.InterruptedSummary
 		curTurn.InterruptedArchiveEnd = len(curTurn.Messages)
 		curTurn.InterruptedSummary = interSum
@@ -1291,6 +1372,122 @@ func (e *Engine) handleOverflow(ctx context.Context, params ipc.InvokeParams) ip
 		return ipc.InvokeResult{Output: err.Error(), IsError: true}
 	}
 	return encodeAssembleResult(assembled, st.state.PrefixEpoch)
+}
+
+// handleCompact performs a manually triggered compaction of one session context.
+// It converts all completed raw turns in the hot window into immutable L1
+// summaries, then merges every scattered L1 summary into the single L2 library
+// (same-level merge, never L3). Any incomplete active turn stays raw so the
+// user can keep working; prefix_epoch advances when the assembled prefix changes.
+func (e *Engine) handleCompact(ctx context.Context, params ipc.InvokeParams) ipc.InvokeResult {
+	var cp compactPayload
+	if len(params.Payload) > 0 && string(params.Payload) != "null" {
+		if err := json.Unmarshal(params.Payload, &cp); err != nil {
+			return ipc.InvokeResult{Output: fmt.Sprintf("invalid context_compact payload: %v", err), IsError: true}
+		}
+	}
+	cid := strings.TrimSpace(cp.ContextID)
+	if cid == "" {
+		cid = strings.TrimSpace(cp.SessionID)
+	}
+	if cid == "" {
+		cid = strings.TrimSpace(params.ContextID)
+	}
+	if cid == "" {
+		return ipc.InvokeResult{Output: `{"compacted":false,"dropped_units":0,"reason":"unknown context"}`}
+	}
+
+	se, exists, release, err := e.lookupExistingSession(cid)
+	if err != nil {
+		return ipc.InvokeResult{Output: err.Error(), IsError: true}
+	}
+	if !exists || se == nil {
+		return ipc.InvokeResult{Output: `{"compacted":false,"dropped_units":0,"reason":"unknown context"}`}
+	}
+	defer release()
+
+	cfgSnap, cfgErr := e.effectiveConfigForSession(cp.ContextConfig, params)
+	if cfgErr != nil {
+		return ipc.InvokeResult{Output: cfgErr.Error(), IsError: true}
+	}
+
+	se.opMu.Lock()
+	defer se.opMu.Unlock()
+	st := se.store
+	envelopeChanged := rememberPromptEnvelopeLocked(st, params)
+	summaryCtx, cancelSummary := withSummaryBudget(ctx)
+	defer cancelSummary()
+
+	// Step 1: Convert every completed raw turn still in the hot window into an
+	// immutable L1 summary. Incomplete active turns stay raw.
+	maxCompleted := 0
+	for _, tid := range st.sortedTurnIDs() {
+		tr := st.turns[tid]
+		if tr == nil || !tr.Completed {
+			continue
+		}
+		if st.summaries[tid] == nil {
+			if sErr := e.ensureSummaryLocked(summaryCtx, cid, st, tid, cfgSnap.SummaryTargetChars, params); sErr != nil {
+				return ipc.InvokeResult{Output: sErr.Error(), IsError: true}
+			}
+		}
+		if tid > maxCompleted {
+			maxCompleted = tid
+		}
+	}
+
+	changed := false
+	if maxCompleted > 0 {
+		if maxCompleted > st.state.IndexedUptoTurn {
+			st.state.IndexedUptoTurn = maxCompleted
+			changed = true
+		}
+		nextVisible := maxCompleted + 1
+		if nextVisible > st.state.VisibleRawFromTurn {
+			st.state.VisibleRawFromTurn = nextVisible
+			changed = true
+		}
+	}
+
+	// Step 2: Merge all scattered L1 summaries into the single L2 library at the
+	// same level, weighted by independent recall counts.
+	if st.state.IndexedUptoTurn > st.state.LibraryUptoTurn {
+		var scattered []*turnSummaryRecord
+		for tid := st.state.LibraryUptoTurn + 1; tid <= st.state.IndexedUptoTurn; tid++ {
+			if sr := st.summaries[tid]; sr != nil {
+				scattered = append(scattered, sr)
+			}
+		}
+		if len(scattered) > 0 {
+			newName, mergedTurnIDs, degraded := e.proxy.compactLibrary(summaryCtx, cid, st.library, scattered, st.recallCounts)
+			st.state.LibraryMergeSeq++
+			lib := &libraryRecord{
+				LibraryID:  fmt.Sprintf("lib_%d", st.state.LibraryMergeSeq),
+				Name:       newName,
+				TurnIDs:    mergedTurnIDs,
+				MergeCount: st.state.LibraryMergeSeq,
+				Degraded:   degraded,
+				CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+			}
+			if sErr := st.saveLibrary(lib); sErr != nil {
+				return ipc.InvokeResult{Output: sErr.Error(), IsError: true}
+			}
+			st.state.LibraryUptoTurn = st.state.IndexedUptoTurn
+			changed = true
+		}
+	}
+
+	if changed {
+		st.state.PrefixEpoch++
+		if sErr := st.saveState(); sErr != nil {
+			return ipc.InvokeResult{Output: sErr.Error(), IsError: true}
+		}
+	} else if envelopeChanged {
+		if sErr := st.saveState(); sErr != nil {
+			return ipc.InvokeResult{Output: sErr.Error(), IsError: true}
+		}
+	}
+	return encodeAssembleResult(buildAssembledMessagesLocked(st), st.state.PrefixEpoch)
 }
 
 // buildAssembledMessagesLocked strictly enforces the 4-zone cache-stable prefix layout:

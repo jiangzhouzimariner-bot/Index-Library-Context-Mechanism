@@ -71,6 +71,9 @@ export function mountContextCard() {
   let hotKey = '';
   let reqSeq = 0;
   let pendingReqId = '';
+  let pendingCompactReqId = '';
+  let compacting = false;
+  let compactNotice = '';
   let refreshTimer = null;
 
   const arcMap = new Map();
@@ -153,6 +156,8 @@ export function mountContextCard() {
       limit,
       totalUsed,
       isEstimated,
+      canCompact: Boolean(st.can_compact),
+      summaryModel: typeof st.summary_model === 'string' ? st.summary_model : '',
       items,
     };
   }
@@ -254,11 +259,28 @@ export function mountContextCard() {
     sectionTitle.appendChild(layersSvg);
     sectionTitle.appendChild(htmlEl('span', '', '索引库式上下文'));
     sectionHead.appendChild(sectionTitle);
-    sectionHead.appendChild(htmlEl(
+    const sectionRight = htmlEl('div', 'ca-idx-section-right');
+    if (snap.summaryModel) {
+      sectionRight.appendChild(htmlEl('span', 'ca-idx-model-pill', `总结模型 ${snap.summaryModel}`));
+    }
+    sectionRight.appendChild(htmlEl(
       'span',
       `ca-idx-mode${snap.mode === 'rolling' ? ' is-rolling' : ''}`,
       snap.mode === 'rolling' ? '滚动窗口' : '冻结窗口',
     ));
+    const compactBtn = htmlEl(
+      'button',
+      'ca-idx-compact-btn',
+      compacting ? '压缩中…' : '手动压缩',
+    );
+    compactBtn.type = 'button';
+    compactBtn.disabled = compacting || !snap.canCompact;
+    compactBtn.title = snap.canCompact
+      ? '将当前热窗口已完成轮次折叠为一级摘要，并合并进二级记忆库（保留未完成的当前轮）'
+      : '暂无可压缩的已完成轮次或散落摘要';
+    compactBtn.addEventListener('click', requestCompact);
+    sectionRight.appendChild(compactBtn);
+    sectionHead.appendChild(sectionRight);
     frag.appendChild(sectionHead);
 
     // 1. Top Donut + Headline + Relative Composition Bar
@@ -384,10 +406,29 @@ export function mountContextCard() {
     tierStrip.appendChild(htmlEl('span', '', `库 ${snap.libraryTurns} 轮`));
     tierStrip.appendChild(htmlEl('span', '', `摘要 ${snap.turnIndexTurns} 轮`));
     tierStrip.appendChild(htmlEl('span', '', `热窗 ${snap.rawTurns} 轮`));
+    if (compactNotice) {
+      tierStrip.appendChild(htmlEl('span', 'ca-idx-compact-note', compactNotice));
+    }
     frag.appendChild(tierStrip);
 
     root.replaceChildren(frag);
     requestAnimationFrame(emitHeight);
+  }
+
+  function requestCompact() {
+    if (compacting) return;
+    compacting = true;
+    compactNotice = '';
+    reqSeq += 1;
+    pendingCompactReqId = `idx_compact_${reqSeq}`;
+    render();
+    postToHost({
+      type: 'craftany:plugin_invoke',
+      requestId: pendingCompactReqId,
+      action: 'compact_context',
+      sessionId,
+      payload: { context_id: sessionId },
+    });
   }
 
   function fetchStatus() {
@@ -457,6 +498,17 @@ export function mountContextCard() {
         break;
       }
       case 'craftany:plugin_result':
+        if (pendingCompactReqId && msg.requestId === pendingCompactReqId) {
+          pendingCompactReqId = '';
+          compacting = false;
+          if (msg.ok === false || msg.isError || msg.is_error) {
+            compactNotice = '压缩失败';
+          } else {
+            compactNotice = '已压缩';
+          }
+          fetchStatus();
+          break;
+        }
         if (!pendingReqId || msg.requestId !== pendingReqId) break;
         if (msg.ok !== false && !msg.isError && !msg.is_error && typeof msg.output === 'string') {
           try {

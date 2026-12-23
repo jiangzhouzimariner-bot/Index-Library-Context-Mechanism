@@ -21,6 +21,7 @@ type contextCardStatus struct {
 	SessionID            string           `json:"session_id"`
 	WindowMode           string           `json:"window_mode"`
 	SummaryTargetChars   int              `json:"summary_target_chars"`
+	SummaryModel         string           `json:"summary_model,omitempty"`
 	KeepRecentTurns      int              `json:"keep_recent_turns"`
 	CompressTriggerTurns int              `json:"compress_trigger_turns"`
 	TurnsUntilRotation   int              `json:"turns_until_rotation"`
@@ -37,6 +38,7 @@ type contextCardStatus struct {
 	LastCachedTokens     int              `json:"last_cached_tokens"`
 	ToolCount            int              `json:"tool_count"`
 	HasLibrary           bool             `json:"has_library"`
+	CanCompact           bool             `json:"can_compact"`
 	Segments             contextCardZones `json:"segments"`
 }
 
@@ -213,6 +215,7 @@ func (e *Engine) handleContextCardStatus(_ context.Context, params ipc.InvokePar
 	var hasLibrary bool
 	var turnIDs []int
 	var rawCompleted []int
+	canCompact := false
 
 	se, exists, release, err := e.lookupExistingSession(cid)
 	if err != nil {
@@ -226,6 +229,7 @@ func (e *Engine) handleContextCardStatus(_ context.Context, params ipc.InvokePar
 		hasLibrary = st.library != nil
 		turnIDs = st.sortedTurnIDs()
 		rawCompleted, _ = collectRawTurnsStatus(st, turnIDs)
+		canCompact = len(rawCompleted) > 0 || state.IndexedUptoTurn > state.LibraryUptoTurn
 		se.opMu.Unlock()
 		if release != nil {
 			release()
@@ -303,6 +307,7 @@ func (e *Engine) handleContextCardStatus(_ context.Context, params ipc.InvokePar
 		SessionID:            cid,
 		WindowMode:           cfg.WindowMode,
 		SummaryTargetChars:   cfg.SummaryTargetChars,
+		SummaryModel:         cfg.SummaryModel,
 		KeepRecentTurns:      n,
 		CompressTriggerTurns: triggerTurns,
 		TurnsUntilRotation:   untilRotation,
@@ -319,6 +324,7 @@ func (e *Engine) handleContextCardStatus(_ context.Context, params ipc.InvokePar
 		LastCachedTokens:     lastCached,
 		ToolCount:            toolCount,
 		HasLibrary:           hasLibrary,
+		CanCompact:           canCompact,
 		Segments: contextCardZones{
 			System: contextCardSegment{
 				Chars:     sysChars + openingChars,

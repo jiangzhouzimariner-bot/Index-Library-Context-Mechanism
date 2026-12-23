@@ -110,6 +110,10 @@ type persistedSessionState struct {
 	LastAssembledMode  string `json:"last_assembled_mode,omitempty"`
 	LastRollingTurnID  int    `json:"last_rolling_turn_id,omitempty"`
 	RecalledInCurrent  []int  `json:"recalled_in_current,omitempty"`
+	// HostSystemPrompt/HostToolsText cache the host-provided model envelope so
+	// summaries generated after a restart can still receive the full prefix.
+	HostSystemPrompt string `json:"host_system_prompt,omitempty"`
+	HostToolsText    string `json:"host_tools_text,omitempty"`
 }
 
 type sessionStore struct {

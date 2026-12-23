@@ -39,9 +39,23 @@ type chatCompletionReq struct {
 	// Strictly NO Tools field here: summarization & library compaction must never supply tools.
 }
 
+type chatToolCallFunctionWire struct {
+	Name      string `json:"name,omitempty"`
+	Arguments string `json:"arguments,omitempty"`
+}
+
+type chatToolCallWire struct {
+	ID       string                   `json:"id,omitempty"`
+	Type     string                   `json:"type,omitempty"`
+	Function chatToolCallFunctionWire `json:"function"`
+}
+
 type chatMsgWire struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string             `json:"role"`
+	Content    string             `json:"content"`
+	ToolCalls  []chatToolCallWire `json:"tool_calls,omitempty"`
+	ToolCallID string             `json:"tool_call_id,omitempty"`
+	Name       string             `json:"name,omitempty"`
 }
 
 type chatCompletionResp struct {
@@ -82,19 +96,29 @@ func proxyRequestModel(ctx context.Context) string {
 }
 
 func (c *llmProxyClient) call(ctx context.Context, sessionID, sysPrompt, userPrompt string) (string, error) {
+	return c.callMessages(ctx, sessionID, []chatMsgWire{
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: userPrompt},
+	})
+}
+
+// callMessages sends a complete chat message list to the CraftAny plugin LLM
+// proxy. The request intentionally omits the top-level "tools" field: helper
+// models summarize the model-visible prefix but must never call tools.
+func (c *llmProxyClient) callMessages(ctx context.Context, sessionID string, messages []chatMsgWire) (string, error) {
 	baseURL := strings.TrimRight(strings.TrimSpace(os.Getenv(envLLMProxyURL)), "/")
 	token := strings.TrimSpace(os.Getenv(envLLMProxyToken))
 	if baseURL == "" || token == "" {
 		return "", errors.New("llm proxy env not configured")
 	}
+	if len(messages) == 0 {
+		return "", errors.New("llm proxy request requires at least one message")
+	}
 
 	reqBody := chatCompletionReq{
-		Model: proxyRequestModel(ctx),
-		Messages: []chatMsgWire{
-			{Role: "system", Content: sysPrompt},
-			{Role: "user", Content: userPrompt},
-		},
-		Stream: false,
+		Model:    proxyRequestModel(ctx),
+		Messages: messages,
+		Stream:   false,
 	}
 	rawBody, err := json.Marshal(reqBody)
 	if err != nil {
@@ -240,23 +264,106 @@ func formatTurnTranscript(tr *turnRecord, maxInputRunes int) string {
 	return trimHeadTailRunes(strings.TrimSpace(b.String()), maxInputRunes)
 }
 
-func (c *llmProxyClient) summarizeTurn(ctx context.Context, sessionID string, tr *turnRecord, targetChars int, recalledTurns []int) (string, bool) {
+// turnSummaryContext carries the complete model-visible prefix for one turn:
+// optional host system prompt and tool definitions, plus the assembled context
+// messages (fixed opening, L2 library, L1 summaries, hot raw turns with the
+// target turn's full ephemeral tool outputs, and any recall evidence).
+type turnSummaryContext struct {
+	SystemPrompt string
+	ToolsText    string
+	Messages     []Message
+}
+
+func messageToWire(m Message) chatMsgWire {
+	content := m.Content
+	if strings.TrimSpace(content) == "" && len(m.Parts) > 0 {
+		content = summarizeMessageTextAndAttachments(m, 0)
+	}
+	wire := chatMsgWire{
+		Role:       strings.ToLower(strings.TrimSpace(m.Role)),
+		Content:    content,
+		ToolCallID: m.ToolCallID,
+		Name:       m.ToolName,
+	}
+	if len(m.ToolCalls) > 0 {
+		wire.ToolCalls = make([]chatToolCallWire, 0, len(m.ToolCalls))
+		for _, tc := range m.ToolCalls {
+			args := strings.TrimSpace(string(tc.Arguments))
+			if args == "" {
+				args = "{}"
+			}
+			wire.ToolCalls = append(wire.ToolCalls, chatToolCallWire{
+				ID:   tc.ID,
+				Type: "function",
+				Function: chatToolCallFunctionWire{
+					Name:      tc.Name,
+					Arguments: args,
+				},
+			})
+		}
+	}
+	return wire
+}
+
+func buildSummaryInstruction(turnID, targetChars int) string {
+	return fmt.Sprintf(
+		"以上是 Turn %d 运行时的完整模型可见上下文前缀（包含系统提示、工具定义、已有二级记忆库/一级摘要、热窗口原文、该轮临时工具输出及回读结果），"+
+			"请为最后一轮 Turn %d 生成不可变的一级单轮摘要（目标不超过 %d 字）。\n"+
+			"硬性要求：\n"+
+			"1. 必须精确保留硬锚点（完整文件路径、核心函数/类名/符号名、报错码或错误原句、最终拍板的结论与改动结果），严禁丢失硬事实，也不要编造不存在的内容；\n"+
+			"2. 优先依据最后一轮的真实用户目标、瞬态读取证据、工具执行与最终结论提炼；历史摘要与热窗口轮次只作为背景，不要把历史内容误写成本轮新结论；\n"+
+			"3. 直接输出摘要正文，不要自行编造 `[回读: ...]` 前缀，也不要调用任何工具。",
+		turnID, turnID, targetChars,
+	)
+}
+
+func buildSummaryWireMessages(ctx turnSummaryContext, turnID, targetChars int) []chatMsgWire {
+	messages := make([]chatMsgWire, 0, len(ctx.Messages)+4)
+	if strings.TrimSpace(ctx.SystemPrompt) != "" {
+		messages = append(messages, chatMsgWire{Role: "system", Content: ctx.SystemPrompt})
+	}
+	if strings.TrimSpace(ctx.ToolsText) != "" {
+		messages = append(messages, chatMsgWire{
+			Role:    "system",
+			Content: "[模型可见工具定义]\n" + strings.TrimSpace(ctx.ToolsText),
+		})
+	}
+	for _, m := range ctx.Messages {
+		messages = append(messages, messageToWire(m))
+	}
+	messages = append(messages, chatMsgWire{
+		Role:    "user",
+		Content: buildSummaryInstruction(turnID, targetChars),
+	})
+	return messages
+}
+
+func (c *llmProxyClient) summarizeTurnWithContext(ctx context.Context, sessionID string, tr *turnRecord, targetChars int, recalledTurns []int, modelCtx turnSummaryContext) (string, bool) {
 	if targetChars <= 0 {
 		targetChars = defaultSummaryTargetChars
 	}
-	transcript := formatTurnTranscript(tr, 24000)
-
 	sysPrompt := fmt.Sprintf(
 		"你是 CraftAny 上下文索引引擎的单轮摘要生成器。请将给定单轮完整交互（含用户目标、瞬态读取证据、工具执行与最终结论）提炼为约 %d 字的高密度中文单轮摘要。"+
 			"硬性要求：必须精确保留所有硬锚点（完整文件路径、核心函数/类名/符号名、报错码或错误原句、最终拍板的结论与改动结果），严禁丢失硬事实，也不要编造不存在的内容。",
 		targetChars,
 	)
-	userPrompt := fmt.Sprintf(
-		"请总结以下 Turn %d 的完整记录（目标字数约 %d 字；直接输出摘要正文，不要自行编造 `[回读: ...]` 前缀）：\n\n%s",
-		tr.TurnID, targetChars, transcript,
-	)
 
-	body, err := c.call(ctx, sessionID, sysPrompt, userPrompt)
+	var messages []chatMsgWire
+	if len(modelCtx.Messages) > 0 {
+		messages = buildSummaryWireMessages(modelCtx, tr.TurnID, targetChars)
+	} else {
+		transcript := formatTurnTranscript(tr, 24000)
+		userPrompt := fmt.Sprintf(
+			"请总结以下 Turn %d 的完整记录（目标字数约 %d 字；直接输出摘要正文，不要自行编造 `[回读: ...]` 前缀）：\n\n%s",
+			tr.TurnID, targetChars, transcript,
+		)
+		messages = []chatMsgWire{
+			{Role: "system", Content: sysPrompt},
+			{Role: "user", Content: userPrompt},
+		}
+	}
+
+	body, err := c.callMessages(ctx, sessionID, messages)
 	degraded := false
 	if err != nil {
 		degraded = true
@@ -273,6 +380,10 @@ func (c *llmProxyClient) summarizeTurn(ctx context.Context, sessionID string, tr
 	}
 	body = trimToRunes(body, avail)
 	return prefix + body, degraded
+}
+
+func (c *llmProxyClient) summarizeTurn(ctx context.Context, sessionID string, tr *turnRecord, targetChars int, recalledTurns []int) (string, bool) {
+	return c.summarizeTurnWithContext(ctx, sessionID, tr, targetChars, recalledTurns, turnSummaryContext{})
 }
 
 // buildDegradedTurnSummary guarantees safe lossless-anchor fallback when the LLM proxy is
@@ -485,22 +596,39 @@ func buildDegradedLibraryName(oldLib *libraryRecord, summaries []*turnSummaryRec
 	return trimToRunes(strings.Join(parts, "；"), 750)
 }
 
-func (c *llmProxyClient) summarizeInterruptedTurn(ctx context.Context, sessionID string, tr *turnRecord, maxOutRunes int) (string, bool) {
+func (c *llmProxyClient) summarizeInterruptedTurnWithContext(ctx context.Context, sessionID string, tr *turnRecord, maxOutRunes int, modelCtx turnSummaryContext) (string, bool) {
 	if maxOutRunes <= 0 {
 		maxOutRunes = 300
 	}
-	transcript := formatTurnTranscript(tr, 24000)
 	sysPrompt := fmt.Sprintf(
 		"你是 CraftAny 单轮中断恢复摘要器。当前单轮执行因上下文体积超限触发强制腾空，请保留用户原始目标、已完成步骤的关键锚点（文件路径、函数名、报错码）与下一步续跑起点，精炼成不超过 %d 字的中断进度摘要。",
 		maxOutRunes,
 	)
-	userPrompt := fmt.Sprintf("请为当前未完成的 Turn %d 生成单轮中断进度摘要：\n\n%s", tr.TurnID, transcript)
+	var messages []chatMsgWire
+	if len(modelCtx.Messages) > 0 {
+		messages = buildSummaryWireMessages(modelCtx, tr.TurnID, maxOutRunes)
+		messages[len(messages)-1].Content = fmt.Sprintf(
+			"以上是 Turn %d 中断时的完整模型可见上下文前缀，请生成不超过 %d 字的单轮中断进度摘要（直接输出摘要正文，不要调用工具）。",
+			tr.TurnID, maxOutRunes,
+		)
+	} else {
+		transcript := formatTurnTranscript(tr, 24000)
+		userPrompt := fmt.Sprintf("请为当前未完成的 Turn %d 生成单轮中断进度摘要：\n\n%s", tr.TurnID, transcript)
+		messages = []chatMsgWire{
+			{Role: "system", Content: sysPrompt},
+			{Role: "user", Content: userPrompt},
+		}
+	}
 
-	out, err := c.call(ctx, sessionID, sysPrompt, userPrompt)
+	out, err := c.callMessages(ctx, sessionID, messages)
 	if err != nil {
 		return trimToRunes(buildDegradedTurnSummary(tr, maxOutRunes), maxOutRunes), true
 	}
 	return trimToRunes(strings.TrimSpace(out), maxOutRunes), false
+}
+
+func (c *llmProxyClient) summarizeInterruptedTurn(ctx context.Context, sessionID string, tr *turnRecord, maxOutRunes int) (string, bool) {
+	return c.summarizeInterruptedTurnWithContext(ctx, sessionID, tr, maxOutRunes, turnSummaryContext{})
 }
 
 func stripLeadingRecallTag(s string) string {

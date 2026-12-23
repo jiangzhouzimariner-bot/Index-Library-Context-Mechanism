@@ -87,6 +87,61 @@ html[data-surface="context_card"][data-theme="light"] {
   white-space: nowrap;
 }
 
+.ca-idx-section-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  min-width: 0;
+}
+
+.ca-idx-model-pill {
+  display: inline-flex;
+  align-items: center;
+  max-width: 120px;
+  height: 16px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--ca-idx-pill-bg);
+  color: var(--ca-muted);
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ca-idx-compact-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid var(--ca-idx-cell-border);
+  background: var(--ca-idx-pill-bg);
+  color: var(--ca-text);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, opacity 0.14s ease;
+}
+
+.ca-idx-compact-btn:hover:not(:disabled) {
+  background: var(--ca-idx-hover);
+}
+
+.ca-idx-compact-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ca-idx-compact-note {
+  color: var(--ca-idx-turn);
+}
+
 .ca-idx-tier-strip {
   display: flex;
   align-items: center;
